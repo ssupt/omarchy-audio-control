@@ -157,6 +157,8 @@ Panel {
   // one picker row naming the current device until it is opened.
   readonly property bool compactDevices: !!audioService && !!audioService.stores
     && !!audioService.stores.settings && audioService.stores.settings.compactDevices === true
+  readonly property bool wheelAdjustsSliders: !!audioService && !!audioService.stores
+    && !!audioService.stores.settings && audioService.stores.settings.wheelAdjustsSliders === true
   property bool outputDevicesExpanded: false
   property bool inputDevicesExpanded: false
   readonly property bool outputDevicesExpandable: canExpandDeviceList(displayAudioSinks, sink)
@@ -1572,6 +1574,7 @@ Panel {
 
               AudioSlider {
                 id: outputSlider
+                wheelAdjustsSliders: root.wheelAdjustsSliders
                 bar: root.bar
                 anchors.top: parent.top
                 anchors.bottom: parent.bottom
@@ -1726,6 +1729,7 @@ Panel {
               // microphone level, the dimmed fill and knob are the gain.
               AudioSlider {
                 id: inputSlider
+                wheelAdjustsSliders: root.wheelAdjustsSliders
                 bar: root.bar
                 anchors.top: parent.top
                 anchors.bottom: parent.bottom
@@ -1838,6 +1842,7 @@ Panel {
 
               AudioStreamRow {
                 id: streamDelegate
+                wheelAdjustsSliders: root.wheelAdjustsSliders
                 required property int index
                 required property string nodeKey
                 width: panelColumn.width
@@ -1914,6 +1919,7 @@ Panel {
 
               AudioStreamRow {
                 id: recordingStreamDelegate
+                wheelAdjustsSliders: root.wheelAdjustsSliders
                 required property int index
                 required property string nodeKey
                 width: panelColumn.width

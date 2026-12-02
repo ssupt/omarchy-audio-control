@@ -16,6 +16,7 @@ CursorSurface {
   required property bool busy
   property bool memberVolumeBusy: false
   property real volumeMaximum: 1
+  property bool wheelAdjustsSliders: false
   property color urgent: Commons.Color.urgent
   property string fontFamily: Style.font.family
 
@@ -191,6 +192,7 @@ CursorSurface {
           node: descriptor ? descriptor.node : null
           connected: !!descriptor && descriptor.connected === true
           maximum: root.volumeMaximum
+          wheelAdjustsSliders: root.wheelAdjustsSliders
           busy: root.memberVolumeBusy
           hasKeyboardCursor: root.hasCursor && root.keyboardControl === index + 1
           foreground: root.foreground

@@ -15,6 +15,7 @@ CursorSurface {
   required property int rowIndex
   property bool recording: false
   property real volumeMaximum: 1.0
+  property bool wheelAdjustsSliders: false
   required property var bar
   required property bool monitorEnabled
   required property bool representsPlayer
@@ -275,6 +276,7 @@ CursorSurface {
 
       AudioSlider {
         id: streamSlider
+        wheelAdjustsSliders: root.wheelAdjustsSliders
         bar: root.bar
         anchors.left: parent.left
         anchors.right: streamPct.left

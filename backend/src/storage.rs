@@ -180,8 +180,13 @@ impl Storage {
             "store.read" => self.read(request.params::<Read>()?.store)?,
             "settings.set" => {
                 let params = request.params::<Setting>()?;
-                if !["outputOverdrive", "captureNotifications", "compactDevices"]
-                    .contains(&params.key.as_str())
+                if ![
+                    "outputOverdrive",
+                    "captureNotifications",
+                    "compactDevices",
+                    "wheelAdjustsSliders",
+                ]
+                .contains(&params.key.as_str())
                 {
                     return Err(invalid());
                 }
@@ -547,6 +552,7 @@ pub fn normalize(kind: Kind, raw: &Value) -> Value {
             value["outputOverdrive"] = json!(raw["outputOverdrive"] == true);
             value["captureNotifications"] = json!(raw["captureNotifications"] != false);
             value["compactDevices"] = json!(raw["compactDevices"] == true);
+            value["wheelAdjustsSliders"] = json!(raw["wheelAdjustsSliders"] == true);
             value
         }
         Kind::Preferences => {
@@ -822,15 +828,7 @@ mod tests {
         assert_eq!(label(&json!("\n Display   Name \t"), 80), "Display Name");
     }
     #[test]
-    fn compact_device_layout_is_an_opt_in_boolean_setting() {
-        assert_eq!(
-            normalize(Kind::Settings, &json!({}))["compactDevices"],
-            false
-        );
-        assert_eq!(
-            normalize(Kind::Settings, &json!({"compactDevices": "yes"}))["compactDevices"],
-            false
-        );
+    fn mixer_controls_are_opt_in_boolean_settings() {
         let directory = tempfile::tempdir().unwrap();
         let storage = Storage {
             directory: directory.path().into(),
@@ -843,11 +841,17 @@ mod tests {
                 params: json!({"key": key, "value": value}),
             })
         };
-        request("compactDevices", true).unwrap();
-        assert_eq!(
-            storage.read(Kind::Settings).unwrap()["compactDevices"],
-            true
-        );
+        for key in ["compactDevices", "wheelAdjustsSliders"] {
+            assert_eq!(normalize(Kind::Settings, &json!({}))[key], false);
+            assert_eq!(
+                normalize(Kind::Settings, &json!({(key): "yes"}))[key],
+                false
+            );
+            request(key, true).unwrap();
+            assert_eq!(storage.read(Kind::Settings).unwrap()[key], true);
+            request(key, false).unwrap();
+            assert_eq!(storage.read(Kind::Settings).unwrap()[key], false);
+        }
         assert!(request("unknownLayout", true).is_err());
     }
     #[test]

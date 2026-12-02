@@ -151,6 +151,7 @@ Item {
   readonly property bool outputOverdrive: !!service && !!service.stores.settings && service.stores.settings.outputOverdrive === true
   readonly property bool captureNotifications: !service || !service.stores.settings || service.stores.settings.captureNotifications !== false
   readonly property bool compactDevices: !!service && !!service.stores.settings && service.stores.settings.compactDevices === true
+  readonly property bool wheelAdjustsSliders: !!service && !!service.stores.settings && service.stores.settings.wheelAdjustsSliders === true
 
   readonly property color foreground: Commons.Color.foreground
   readonly property color background: Commons.Color.background
@@ -165,6 +166,11 @@ Item {
     key: "compactDevices",
     label: "Compact device lists",
     description: "Show only the current output and microphone in the quick mixer; select one to choose another device."
+  })
+  readonly property var wheelAdjustsSlidersDefinition: ({
+    key: "wheelAdjustsSliders",
+    label: "Adjust sliders with the scroll wheel",
+    description: "Turn this off to scroll the mixer when the pointer is over a slider."
   })
   readonly property var availablePolicyCore: policy.availableCore
   readonly property var availablePolicyVolumes: policy.availableVolumes
@@ -186,7 +192,8 @@ Item {
   readonly property int audioPortStartIndex: 1
   readonly property int deviceProfileStartIndex: audioPortStartIndex + audioPorts.length
   readonly property int compactDevicesIndex: deviceProfileStartIndex + deviceCards.length
-  readonly property int balanceStartIndex: compactDevicesIndex + 1
+  readonly property int wheelAdjustsSlidersIndex: compactDevicesIndex + 1
+  readonly property int balanceStartIndex: wheelAdjustsSlidersIndex + 1
   readonly property int outputBalanceIndex: outputBalanceAvailable ? balanceStartIndex : -1
   readonly property int inputBalanceIndex: inputBalanceAvailable
     ? balanceStartIndex + (outputBalanceAvailable ? 1 : 0) : -1
@@ -417,7 +424,7 @@ Item {
   function setAudioControlSetting(key, value) {
     if (!audioControlSettingsWritable || audioControlWritePending
         || (key !== "outputOverdrive" && key !== "captureNotifications"
-          && key !== "compactDevices")) return
+          && key !== "compactDevices" && key !== "wheelAdjustsSliders")) return
     if (!service || !service.ready) return
     audioControlWritePending = true
     settingsSaveError = ""
@@ -656,6 +663,10 @@ Item {
     }
     if (activeTab === 0 && selectedIndex === compactDevicesIndex) {
       setCompactDevices(!compactDevices)
+      return
+    }
+    if (activeTab === 0 && selectedIndex === wheelAdjustsSlidersIndex) {
+      setAudioControlSetting("wheelAdjustsSliders", !wheelAdjustsSliders)
       return
     }
     if (activeTab === 0
@@ -1569,6 +1580,7 @@ Item {
                       readonly property int rowIndex: root.policyVolumeStartIndex + index
                       width: parent.width
                       definition: modelData
+                      wheelAdjustsSliders: root.wheelAdjustsSliders
                       value: Number(Model.mapValue(root.policySettings, modelData.key, 0))
                       enabled: root.policySettingsLoaded && !policy.busy
                         && !root.policyMutationBlocked
@@ -1784,6 +1796,7 @@ Item {
                     keyboardControl: root.routingControl
                     memberVolumeBusy: root.audioMutationBusy || root.routingMutation
                     volumeMaximum: root.outputOverdrive ? 1.5 : 1.0
+                    wheelAdjustsSliders: root.wheelAdjustsSliders
                     hasCursor: root.cursorActive && root.activeTab === 4
                       && root.selectedIndex === root.outputGroupStartIndex
                         + outputGroupDelegate.index
@@ -2273,7 +2286,7 @@ Item {
                   spacing: Style.space(8)
 
                   PanelSectionHeader {
-                    text: "QUICK MIXER"
+                    text: "MIXER CONTROLS"
                     foreground: root.foreground
                     fontFamily: root.fontFamily
                   }
@@ -2294,6 +2307,24 @@ Item {
                       root.ensureCursorVisible(compactDevicesRow)
                     onHovered: root.setCursor(root.compactDevicesIndex)
                     onActivated: root.setCompactDevices(!root.compactDevices)
+                  }
+
+                  AudioPolicyToggleRow {
+                    id: wheelAdjustsSlidersRow
+                    width: parent.width
+                    definition: root.wheelAdjustsSlidersDefinition
+                    checked: root.wheelAdjustsSliders
+                    enabled: root.audioControlSettingsWritable
+                      && !root.audioControlWritePending
+                    hasCursor: root.cursorActive && root.activeTab === 0
+                      && root.selectedIndex === root.wheelAdjustsSlidersIndex
+                    foreground: root.foreground
+                    fill: root.hoverFill
+                    fontFamily: root.fontFamily
+                    onHasCursorChanged: if (hasCursor)
+                      root.ensureCursorVisible(wheelAdjustsSlidersRow)
+                    onHovered: root.setCursor(root.wheelAdjustsSlidersIndex)
+                    onActivated: root.setAudioControlSetting("wheelAdjustsSliders", !root.wheelAdjustsSliders)
                   }
                 }
 
@@ -2317,6 +2348,7 @@ Item {
 
                   AudioBalanceRow {
                     id: outputBalanceRow
+                    wheelAdjustsSliders: root.wheelAdjustsSliders
                     visible: root.outputBalanceAvailable
                     node: root.outputDevice
                     label: "Output"
@@ -2336,6 +2368,7 @@ Item {
 
                   AudioBalanceRow {
                     id: inputBalanceRow
+                    wheelAdjustsSliders: root.wheelAdjustsSliders
                     visible: root.inputBalanceAvailable
                     node: root.inputDevice
                     label: "Input"

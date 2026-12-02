@@ -1,4 +1,6 @@
 import QtQuick
+import QtQuick.Window
+import QtTest as Test
 import Quickshell
 
 ShellRoot {
@@ -8,9 +10,32 @@ ShellRoot {
   property var advanced: null
   property var advancedWindow: null
   property var dropdown: null
+  property var slider: null
+  property int wheelWrites: 0
+  property real lastSliderValue: 0
   property int phase: 0
   property int hostCloses: 0
   property bool failed: false
+
+  Test.TestCase { id: pointer; name: "MixerWheel"; when: false; optional: true }
+  Window {
+    id: wheelWindow
+    width: 320
+    height: 160
+    Flickable {
+      id: wheelScroll
+      anchors.fill: parent
+      contentWidth: width
+      contentHeight: 500
+    }
+  }
+  Connections {
+    target: root.slider
+    function onReleased(value) {
+      root.wheelWrites++
+      root.lastSliderValue = value
+    }
+  }
 
   function check(condition, message) {
     if (condition) return true
@@ -92,9 +117,30 @@ ShellRoot {
         root.mixerOpen = false
         root.advancedWindow.visible = true
         root.advanced.open("{}")
-      } else {
+      } else if (root.phase === 3) {
         if (!root.check(root.mixerOpen && !root.advanced.opened && root.hostCloses === 0,
             "The advanced quick-panel proxy hid the new mixer")) return
+        root.slider = root.create("qml/components/AudioSlider.qml", {
+          parent: wheelScroll.contentItem, x: 20, y: 30, width: 280, value: 0.5
+        })
+        if (!root.slider) return
+        wheelWindow.show()
+      } else if (root.phase === 4) {
+        pointer.mouseWheel(root.slider, root.slider.width / 2, root.slider.height / 2, 0, -120)
+      } else if (root.phase === 5) {
+        if (!root.check(wheelScroll.contentY > 0 && root.wheelWrites === 0,
+            "The default wheel action did not scroll past the slider")) return
+        wheelScroll.cancelFlick()
+        wheelScroll.contentY = 0
+        root.slider.wheelAdjustsSliders = true
+        pointer.mouseWheel(root.slider, root.slider.width / 2, root.slider.height / 2, 0, -120)
+      } else if (root.phase === 6) {
+        if (!root.check(wheelScroll.contentY === 0 && root.wheelWrites === 1
+            && Math.abs(root.lastSliderValue - 0.45) < 0.001,
+            "Opting in did not send the wheel event to the slider")) return
+        root.slider.wheelAdjustsSliders = false
+        pointer.mouseClick(root.slider, root.slider.width / 2, root.slider.height / 2)
+        if (!root.check(root.wheelWrites === 2, "Scroll-only mode blocked a pointer adjustment")) return
         console.log("PANEL_LIFECYCLE_SUCCESS")
         Qt.quit()
       }
