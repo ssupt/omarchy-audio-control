@@ -68,6 +68,7 @@ impl Service {
                 state["profiles"] = profiles;
                 state["ports"] = ports;
                 state["inputLoopbacks"] = native::catalog::input_loopbacks(graph);
+                state["pcmDevices"] = crate::pcm::snapshot(graph);
             }
             state["connected"] = json!(graph.connected);
             state["graphReady"] = json!(graph.ready);

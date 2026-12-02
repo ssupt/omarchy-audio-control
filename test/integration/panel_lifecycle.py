@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise mixer window handoff and wheel input in the real QML controls."""
+"""Exercise mixer window handoff and input in the real QML controls."""
 import json
 import os
 from pathlib import Path
@@ -28,4 +28,4 @@ with tempfile.TemporaryDirectory(prefix='audio-panel-lifecycle-') as temporary:
     output = result.stdout+result.stderr
     assert result.returncode == 0 and 'PANEL_LIFECYCLE_SUCCESS' in output, output
     assert not any(error in output for error in ('PANEL_LIFECYCLE_FAILURE', 'ReferenceError:', 'TypeError:', 'Binding loop')), output
-print('PASS: mixer window handoff, scroll-only sliders, and opt-in wheel adjustment')
+print('PASS: mixer window handoff, slider wheel modes, and dropdown navigation')

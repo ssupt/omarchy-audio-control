@@ -11,6 +11,10 @@ ShellRoot {
   property var advancedWindow: null
   property var dropdown: null
   property var slider: null
+  property var picker: null
+  property var pickerList: null
+  property var pickerScrollBar: null
+  property string picked: ""
   property int wheelWrites: 0
   property real lastSliderValue: 0
   property int phase: 0
@@ -36,6 +40,11 @@ ShellRoot {
       root.lastSliderValue = value
     }
   }
+  Connections {
+    target: root.picker
+    function onChanged(value) { root.picked = value }
+    function onSelectionChanged(values) { root.picker.values = values }
+  }
 
   function check(condition, message) {
     if (condition) return true
@@ -50,6 +59,14 @@ ShellRoot {
     var item = component.createObject(root, properties)
     check(!!item, "Could not create " + path)
     return item
+  }
+  function highlightedOptions() {
+    var highlighted = []
+    for (var index = 0; index < pickerList.count; index++) {
+      var option = pickerList.itemAtIndex(index)
+      if (option && option.color.a > 0) highlighted.push(index)
+    }
+    return highlighted.join(",")
   }
   function descendants(item) {
     var found = [], pending = [item]
@@ -141,6 +158,81 @@ ShellRoot {
         root.slider.wheelAdjustsSliders = false
         pointer.mouseClick(root.slider, root.slider.width / 2, root.slider.height / 2)
         if (!root.check(root.wheelWrites === 2, "Scroll-only mode blocked a pointer adjustment")) return
+        wheelWindow.width = 420
+        wheelWindow.height = 360
+        var choices = Array.from({length: 16}, (_, index) => "Format " + index)
+        choices.push({value: "pcm", label: "96 kHz · 24-bit packed"})
+        root.picker = root.create("qml/components/AudioDropdown.qml", {
+          parent: wheelWindow.contentItem, x: 310, y: 306, width: 100,
+          value: "Format 13", options: choices
+        })
+        if (!root.picker) return
+        root.picker.open()
+      } else if (root.phase === 7) {
+        var menu = pointer.findChild(root.picker, "audioDropdownPopup")
+        if (!menu.opened) return
+        var search = pointer.findChild(menu.contentItem, "audioDropdownSearch")
+        root.pickerList = pointer.findChild(menu.contentItem, "audioDropdownOptions")
+        root.pickerScrollBar = pointer.findChild(menu.contentItem, "audioDropdownScrollBar")
+        var position = menu.contentItem.mapToItem(wheelWindow.contentItem, 0, 0)
+        if (!root.check(root.picker.popupOpen && search.activeFocus
+            && position.x >= 0 && position.y >= 0
+            && position.x + menu.contentItem.width <= wheelWindow.width
+            && position.y + menu.contentItem.height < root.picker.y,
+            "The long dropdown did not fit above its trigger: " + JSON.stringify({
+              open: root.picker.popupOpen, focused: search.activeFocus, x: position.x, y: position.y,
+              width: menu.contentItem.width, height: menu.contentItem.height, trigger: root.picker.y
+            }))) return
+        if (!root.check(root.pickerList.currentIndex === 13 && root.pickerList.contentY > 0,
+            "The dropdown did not reveal the current choice")) return
+        if (!root.check(root.pickerScrollBar && root.pickerScrollBar.visible,
+            "The overflowing dropdown did not show a scrollbar")) return
+        pointer.keyClick(Qt.Key_9)
+        pointer.keyClick(Qt.Key_6)
+      } else if (root.phase === 8) {
+        if (!root.check(root.pickerList.count === 1, "Typing did not filter the options")) return
+        if (!root.check(!root.pickerScrollBar.visible
+            && root.pickerList.itemAtIndex(0).width === root.pickerList.width,
+            "Filtering to one option left the scrollbar or its gutter visible")) return
+        pointer.keyClick(Qt.Key_Down)
+        pointer.keyClick(Qt.Key_Return)
+      } else if (root.phase === 9) {
+        if (!root.check(!root.picker.popupOpen && root.picked === "pcm",
+            "Keyboard selection did not choose the matching option")) return
+        root.picker.open()
+      } else if (root.phase === 10) {
+        if (!root.check(root.pickerList.count === 17, "The filter was retained after reopening")) return
+        pointer.keyClick(Qt.Key_Escape)
+        if (!root.check(!root.picker.popupOpen, "Escape did not dismiss the dropdown")) return
+        root.picker.multiple = true
+        root.picker.options = ["Speakers", "Headphones", "USB DAC"]
+        root.picker.values = ["Speakers"]
+        root.picker.open()
+      } else if (root.phase === 11) {
+        var shortMenu = pointer.findChild(root.picker, "audioDropdownPopup")
+        if (!shortMenu.opened) return
+        if (!root.check(!root.pickerScrollBar.visible,
+            "A dropdown that exactly fits its options displayed a scrollbar")) return
+        var middleOption = root.pickerList.itemAtIndex(1)
+        pointer.mouseMove(middleOption, middleOption.width / 2, middleOption.height / 2)
+        if (!root.check(root.highlightedOptions() === "1",
+            "Hover should highlight just the row under the pointer")) return
+        pointer.keyClick(Qt.Key_End)
+        if (!root.check(root.highlightedOptions() === "2",
+            "Keyboard navigation should highlight just the focused row")) return
+        var firstOption = root.pickerList.itemAtIndex(0)
+        pointer.mouseMove(firstOption, firstOption.width / 2, firstOption.height / 2)
+        if (!root.check(root.highlightedOptions() === "0",
+            "Moving the pointer should resume highlighting the hovered row")) return
+        pointer.mouseMove(wheelWindow.contentItem, 8, 320)
+        if (!root.check(root.highlightedOptions() === "",
+            "Leaving the dropdown should clear the pointer highlight")) return
+        var option = root.pickerList.itemAtIndex(1)
+        pointer.mouseClick(option, option.width / 2, option.height / 2)
+        if (!root.check(root.picker.popupOpen && root.picker.values.join(",") === "Speakers,Headphones",
+            "The output group dropdown did not retain both choices")) return
+        pointer.mouseClick(wheelWindow.contentItem, 8, 320)
+        if (!root.check(!root.picker.popupOpen, "Clicking outside did not dismiss the dropdown")) return
         console.log("PANEL_LIFECYCLE_SUCCESS")
         Qt.quit()
       }

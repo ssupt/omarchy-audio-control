@@ -5,6 +5,7 @@ mod diagnostics;
 mod groups;
 mod master_mute;
 mod microphone;
+mod pcm;
 mod policy;
 mod routing;
 mod state;
@@ -179,7 +180,8 @@ impl Service {
                         "store.read", "settings.set", "preferences.default", "preferences.profile",
                         "rules.set_app", "rules.delete_app", "devices.alias", "devices.flag", "devices.forget",
                         "scenes.save", "scenes.delete", "scene.apply", "scene.capture",
-                        "microphone.start", "microphone.stop", "diagnostics.refresh", "diagnostics.copy", "groups.create", "groups.update", "groups.delete", "policy.set", "port.set", "profile.set", "default.set", "default.compat", "route.set"
+                        "microphone.start", "microphone.stop", "diagnostics.refresh", "diagnostics.copy", "groups.create", "groups.update", "groups.delete", "policy.set", "port.set", "profile.set", "default.set", "default.compat", "route.set",
+                        "pcm.read", "pcm.probe", "pcm.set"
                     ],
                     "maxFrameBytes": MAX_FRAME_BYTES, "maxSnapshotBytes": MAX_SNAPSHOT_BYTES
                 }))
@@ -201,6 +203,7 @@ impl Service {
             "profile.set" => self.profile_request(request).await,
             "port.set" => self.port_request(request).await,
             "policy.set" => self.policy_request(request).await,
+            "pcm.read" | "pcm.probe" | "pcm.set" => self.pcm_request(request).await,
             "diagnostics.refresh" => self.refresh_diagnostics(request).await,
             "diagnostics.copy" => self.copy_diagnostics(request).await,
             "groups.create" | "groups.update" | "groups.delete" => {

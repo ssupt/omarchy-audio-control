@@ -2,6 +2,7 @@ import QtQuick
 import qs.Ui
 import qs.Commons
 import qs.Commons as Commons
+import "../components"
 
 CursorSurface {
   id: root
@@ -54,10 +55,6 @@ CursorSurface {
     memberMenuReportedOpen = next
     menuToggled(next)
   }
-  function syncMemberValues() { memberSelect.values = root.members || [] }
-
-  onMembersChanged: syncMemberValues()
-  Component.onCompleted: syncMemberValues()
   Component.onDestruction: reportMemberMenu(false)
 
   Column {
@@ -102,11 +99,12 @@ CursorSurface {
         }
       }
 
-      MultiSelect {
+      AudioDropdown {
         id: memberSelect
         width: parent.width - groupLabels.width - deleteButton.width - parent.spacing * 2
         showLabel: false
-        values: []
+        multiple: true
+        values: root.members || []
         options: root.options
         triggerLabel: "Choose outputs"
         emptyText: "No physical outputs available"
@@ -117,12 +115,7 @@ CursorSurface {
         fontFamily: root.fontFamily
 
         onHovered: function(on) { if (on) root.cursorRequested() }
-        onChanged: function(values) {
-          root.membersChosen(values)
-          // The service commits transactionally. Retain the stored selection
-          // until the watched rules file confirms the new member set.
-          Qt.callLater(function() { memberSelect.values = root.members })
-        }
+        onSelectionChanged: function(values) { root.membersChosen(values) }
         onPopupOpenChanged: root.reportMemberMenu(popupOpen)
       }
 

@@ -28,6 +28,12 @@ Item {
     id: policy
     onSettled: root.clampCursor()
   }
+  AudioPcmController {
+    id: pcm
+    service: root.service
+    active: window.visible && root.activeTab === 0
+    onDevicesChanged: root.clampCursor()
+  }
   AudioRulesController {
     service: root.service
     id: rulesStore
@@ -101,7 +107,7 @@ Item {
   readonly property bool diagnosticsMutationBusy: diagnostics.speakerTesting
     || diagnostics.recovering
   readonly property bool graphMutationBusy: !service || !service.ready || service.transactionBusy || sceneController.busy
-    || profileSetPending || portSetPending || microphoneTest.busy || policy.busy
+    || profileSetPending || portSetPending || microphoneTest.busy || policy.busy || pcm.busy
   readonly property bool sceneMutationBusy: graphMutationBusy
     || sceneWritePending
     || diagnosticsMutationBusy
@@ -200,6 +206,7 @@ Item {
   readonly property int deviceItemCount: balanceStartIndex
     + (outputBalanceAvailable ? 1 : 0) + (inputBalanceAvailable ? 1 : 0)
   readonly property int microphoneTestIndex: inputDevice ? deviceItemCount : -1
+  readonly property int pcmStartIndex: deviceItemCount + (inputDevice ? 1 : 0)
   readonly property int policyExperimentalStartIndex: availablePolicyCore.length
   readonly property int captureNotificationIndex: policyExperimentalStartIndex
     + availablePolicyExperimental.length
@@ -220,7 +227,7 @@ Item {
       : (activeTab === 3
         ? 1 + audioScenes.length
         : (activeTab === 0
-          ? deviceItemCount + (inputDevice ? 1 : 0)
+          ? pcmStartIndex + pcm.devices.length
           : (activeTab === 1 ? 2 + bluetoothCards.length : policyItemCount))))
   readonly property bool audioMutationBusy: graphMutationBusy || diagnosticsMutationBusy
   onAudioMutationBusyChanged: if (!audioMutationBusy) enforceOutputVolumeLimit()
@@ -566,7 +573,7 @@ Item {
     if (newDeviceDropdown) newDeviceDropdown.close()
     if (outputGroupCreateRow) outputGroupCreateRow.closeMemberMenu()
     var repeaters = [deviceProfileRepeater, bluetoothProfileRepeater,
-      audioPortRepeater, outputGroupRepeater, routingRuleRepeater]
+      audioPortRepeater, outputGroupRepeater, routingRuleRepeater, pcmRepeater]
     for (var r = 0; r < repeaters.length; r++) {
       var repeater = repeaters[r]
       if (!repeater) continue
@@ -685,6 +692,11 @@ Item {
       if (profileSetPending || portSetPending || sceneController.busy
           || policy.writing || diagnosticsMutationBusy) return
       microphoneTest.activate()
+      return
+    }
+    if (activeTab === 0 && selectedIndex >= pcmStartIndex) {
+      var pcmRow = pcmRepeater.itemAt(selectedIndex - pcmStartIndex)
+      if (pcmRow) pcmRow.togglePortMenu()
       return
     }
     if (activeTab === 1 && selectedIndex === 0) {
@@ -1904,6 +1916,7 @@ Item {
 
                     AudioDropdown {
                       id: newAppDropdown
+                      triggerLabel: "Choose an application"
                       width: parent.width - newAppLabels.width - parent.spacing
                       showLabel: false
                       popupDirection: "down"
@@ -1990,6 +2003,7 @@ Item {
 
                     AudioDropdown {
                       id: newDeviceDropdown
+                      triggerLabel: "Choose a device"
                       width: parent.width - newDeviceLabels.width - parent.spacing
                       showLabel: false
                       popupDirection: "down"
@@ -2426,6 +2440,73 @@ Item {
                     onPrimaryActivated: microphoneTest.activate()
                     onDiscarded: microphoneTest.discard()
                   }
+                }
+
+                PanelSeparator {
+                  visible: root.activeTab === 0 && pcm.devices.length > 0
+                  foreground: root.foreground
+                }
+
+                Column {
+                  visible: root.activeTab === 0 && pcm.devices.length > 0
+                  width: parent.width
+                  spacing: Style.space(8)
+
+                  PanelSectionHeader {
+                    text: "HARDWARE PCM FORMAT"
+                    foreground: root.foreground
+                    fontFamily: root.fontFamily
+                  }
+
+                  Text {
+                    textFormat: Text.PlainText
+                    width: parent.width
+                    text: "Select Auto to use WirePlumber’s defaults. Changing a format restarts WirePlumber and may briefly interrupt audio."
+                    color: Qt.darker(root.foreground, 1.35)
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                    wrapMode: Text.WordWrap
+                  }
+
+                  Repeater {
+                    id: pcmRepeater
+                    model: (root.visitedTabs & 1) ? pcm.devices : []
+
+                    AudioPortRow {
+                      id: pcmRow
+                      required property var modelData
+                      required property int index
+                      readonly property var mode: pcm.modeFor(modelData)
+                      width: parent.width
+                      port: ({label: modelData.label, activePort: pcm.modeKey(mode), ports: pcm.options(modelData)})
+                      detail: !modelData.identity ? "Disconnected"
+                        : (modelData.direction === "input" ? "Input PCM format" : "Output PCM format")
+                      canReset: mode !== null
+                      rowIndex: root.pcmStartIndex + index
+                      menuEnabled: !root.audioMutationBusy && !pcm.loading
+                      foreground: root.foreground
+                      fill: root.hoverFill
+                      fontFamily: root.fontFamily
+                      hasCursor: root.cursorActive && root.activeTab === 0
+                        && root.selectedIndex === rowIndex
+                      onHasCursorChanged: if (hasCursor) root.ensureCursorVisible(pcmRow)
+                      onCursorRequested: root.setCursor(rowIndex)
+                      onMenuToggled: function(open) { root.updateProfileMenu(open) }
+                      onPortSelected: function(value) { pcm.choose(modelData, value) }
+                      onResetRequested: pcm.choose(modelData, "auto")
+                    }
+                  }
+                }
+
+                Text {
+                  textFormat: Text.PlainText
+                  visible: root.activeTab === 0 && pcm.status !== ""
+                  width: parent.width
+                  text: pcm.status
+                  color: pcm.statusIsError ? root.urgent : root.foreground
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.bodySmall
+                  wrapMode: Text.WordWrap
                 }
 
                 Text {

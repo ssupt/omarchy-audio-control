@@ -215,6 +215,8 @@ CursorSurface {
       // and the slider below continues to own volume changes.
       AudioDropdown {
         id: routeDropdown
+        label: root.recording ? "Recording input" : "Playback output"
+        showLabel: false
         anchors.left: parent.left
         anchors.leftMargin: streamMuteIcon.width
         anchors.right: parent.right
@@ -223,20 +225,14 @@ CursorSurface {
         z: 1
         visible: root.routeMenuAvailable
         rowHeight: height
-        popupRowHeight: Style.space(34)
         popupDirection: {
           var position = root.bar ? root.bar.position : "left"
           if (position === "top") return "down"
           if (position === "bottom") return "up"
           return position === "right" ? "left" : "right"
         }
-        popupGap: popupDirection === "left"
-          ? Style.space(6) + streamMuteIcon.width
-          : (popupDirection === "right" ? Style.space(6) : Style.spacing.xxs)
         popupOffsetX: popupDirection === "down" || popupDirection === "up"
           ? -Style.space(6) - streamMuteIcon.width : 0
-        popupSideAlignment: "center"
-        popupAnchorHeight: streamColumn.height
         popupWidth: root.width
         chevronOnly: true
         showChevron: false
