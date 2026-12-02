@@ -172,12 +172,13 @@ Item {
   readonly property var bluetoothCards: Model.audioCardsByBluetooth(audioCards, true)
   readonly property var deviceCards: Model.audioCardsByBluetooth(audioCards, false)
   readonly property var pipewireNodes: Pipewire.nodes ? Pipewire.nodes.values : []
-  readonly property var defaultOutputDevice: Pipewire.defaultAudioSink
-  readonly property var outputDevice: Model.outputVolumeNode(pipewireNodes, defaultOutputDevice,
-    service && service.ready ? service.outputs : null)
+  readonly property var outputState: service && service.ready ? service.outputs : null
+  readonly property var defaultOutputDevice: Model.outputDefaultNode(pipewireNodes, Pipewire.defaultAudioSink, outputState)
+  readonly property var outputDevice: Model.outputVolumeNode(pipewireNodes, defaultOutputDevice, outputState)
 
   readonly property var rawInputDevice: Pipewire.defaultAudioSource
-  readonly property var inputDevice: usableInputNode(rawInputDevice)
+  readonly property var inputLoopbacks: service && service.ready ? service.inputLoopbacks : null
+  readonly property var inputDevice: Model.usableInputNode(rawInputDevice, inputLoopbacks)
     && mutableAudioNode(rawInputDevice) ? rawInputDevice : null
   readonly property bool inputDeviceMuted: audioNodeMuted(inputDevice, true)
   readonly property bool outputBalanceAvailable: balanceAvailable(outputDevice)
@@ -323,18 +324,6 @@ Item {
         match = candidate
       }
       return match === node
-    } catch (_error) {
-      return false
-    }
-  }
-
-  function usableInputNode(node) {
-    try {
-      return !!node && node.ready === true && !!node.audio
-        && node.isStream !== true && node.isSink !== true
-        && Model.nodeName(node) !== "" && Model.isAudioSource(node)
-        && !Model.isMonitorSource(node)
-        && !Model.isInternalAudioNode(Model.nodeName(node), Model.nodeProps(node))
     } catch (_error) {
       return false
     }

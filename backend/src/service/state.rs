@@ -67,6 +67,7 @@ impl Service {
                 let (profiles, ports) = native::catalog::snapshot(graph);
                 state["profiles"] = profiles;
                 state["ports"] = ports;
+                state["inputLoopbacks"] = native::catalog::input_loopbacks(graph);
             }
             state["connected"] = json!(graph.connected);
             state["graphReady"] = json!(graph.ready);

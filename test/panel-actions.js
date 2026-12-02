@@ -52,6 +52,8 @@ function panel() {
     ['var', 'masterState'],
     ['bool', 'activeRecordingMuted'],
     ['bool', 'anyAudible'],
+    ['bool', 'outputDevicesExpandable'],
+    ['bool', 'inputDevicesExpandable'],
     ['bool', 'outputDevicesCollapsed'],
     ['bool', 'inputDevicesCollapsed'],
     ['var', 'activeOutputRowNode'],
@@ -92,6 +94,48 @@ function panel() {
   assert.equal(p.setDefaultDevice(output, null, 'output'), false)
   assert.equal(requests.length, 1, 'A conflicting transaction must stay guarded')
   assert(p.interactionError)
+}
+
+{
+  const { context: p, output, levels } = panel()
+  const dummy = node(9)
+  dummy.name = 'auto_null'
+  dummy.isSink = true
+  output.isSink = true
+  const identity = { generation: 'g', id: output.id, serial: String(output.id) }
+  const outputs = { volume: { source: identity, target: identity } }
+  p.nodes = [dummy, output]
+  p.sink = Model.outputDefaultNode(p.nodes, dummy, outputs)
+  p.volumeSink = Model.outputVolumeNode(p.nodes, p.sink, outputs)
+  assert.equal(p.sink, output)
+  assert.equal(p.volumeSink, output)
+  assert.equal(p.setOutputVolume(.55), .55)
+  assert.deepEqual(levels.map(change => change.node), [output])
+  p.sink = Model.outputDefaultNode(p.nodes, dummy, null)
+  p.volumeSink = p.sink
+  p.hasOutput = false
+  p.outputVolume = 0
+  assert.equal(p.sink, null)
+  assert.equal(p.outputVolumeName(0, false), 'Output unavailable')
+  assert.equal(p.setOutputVolume(.55), 0)
+  assert.equal(levels.length, 1)
+}
+
+{
+  const { context: p, input } = panel()
+  input.name = 'bluez_input.earbuds'
+  input.isSink = false
+  input.properties['bluez5.loopback'] = true
+  p.inputLoopbacks = {}
+  assert.equal(p.usableInputNode(input), false)
+  p.inputLoopbacks = { [input.id]: 'old-serial' }
+  assert.equal(p.usableInputNode(input), false)
+  p.inputLoopbacks = { [input.id]: String(input.id) }
+  assert.equal(p.usableInputNode(input), true)
+  p.inputLoopbacks = {}
+  assert.equal(p.usableInputNode(input), false)
+  delete input.properties['bluez5.loopback']
+  assert.equal(p.usableInputNode(input), true)
 }
 
 for (const action of ['toggleOutputMute', 'toggleInputMute', 'adjustVolume']) {
@@ -441,6 +485,7 @@ for (const action of ['toggleOutputMute', 'toggleInputMute', 'adjustVolume']) {
   p.compactDevices = true
   p.outputDevicesExpanded = false
   p.inputDevicesExpanded = false
+  p.sink = speakers
   p.displayAudioSinks = [speakers]
   p.displayAudioSources = [internalMic]
   assert.equal(p.outputDevicesCollapsed, true)
@@ -456,6 +501,27 @@ for (const action of ['toggleOutputMute', 'toggleInputMute', 'adjustVolume']) {
   p.inputDevicesExpanded = true
   assert.equal(p.outputDevicesCollapsed, true)
   assert.equal(p.inputDevicesCollapsed, true)
+
+  // A single visible alternative still supports opening and selecting by keyboard.
+  p.outputDevicesExpanded = false
+  p.inputDevicesExpanded = false
+  p.displayAudioSinks = [headphones]
+  p.displayAudioSources = [usbMic]
+  const selections = []
+  p.setDefaultSink = node => selections.push(node)
+  p.setDefaultSource = node => selections.push(node)
+  for (const section of ['output', 'input']) {
+    assert.equal(p.sectionCount(section), 1)
+    p.focusSection = section
+    p.selectedIndex = 0
+    p.activateCursor()
+    assert.equal(p[section + 'DevicesCollapsed'], false)
+    assert.equal(p[section + 'DevicesExpanded'], true)
+    assert.equal(p.selectedIndex, 0)
+    p.activateCursor()
+    assert.equal(p[section + 'DevicesCollapsed'], true)
+  }
+  assert.deepEqual(selections, [headphones, usbMic])
 }
 
 {

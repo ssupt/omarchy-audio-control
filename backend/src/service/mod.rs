@@ -3,6 +3,7 @@ mod audio;
 mod automation;
 mod diagnostics;
 mod groups;
+mod master_mute;
 mod microphone;
 mod policy;
 mod routing;
@@ -14,7 +15,6 @@ use crate::storage::Storage;
 use crate::{PROTOCOL_VERSION, SERVICE_NAME};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::watch;
@@ -25,12 +25,6 @@ const MAX_OPERATIONS: u32 = 32;
 struct CatalogState {
     fingerprint: String,
     last_sequence: u64,
-}
-
-#[derive(Default)]
-struct MasterMutedStreams {
-    generation: String,
-    streams: BTreeSet<(u32, String)>,
 }
 
 /// Shared by all UI/CLI connections. Domain state and transaction ownership
@@ -48,7 +42,6 @@ pub struct Service {
     microphone: tokio::sync::Mutex<microphone::Session>,
     diagnostics: tokio::sync::Mutex<Option<diagnostics::Sample>>,
     catalog: std::sync::Mutex<CatalogState>,
-    master_muted_streams: std::sync::Mutex<MasterMutedStreams>,
 }
 
 #[derive(Deserialize)]
@@ -112,7 +105,6 @@ impl Service {
             microphone: tokio::sync::Mutex::new(microphone::Session::default()),
             diagnostics: tokio::sync::Mutex::new(None),
             catalog: std::sync::Mutex::new(CatalogState::default()),
-            master_muted_streams: std::sync::Mutex::new(MasterMutedStreams::default()),
         }))
     }
 

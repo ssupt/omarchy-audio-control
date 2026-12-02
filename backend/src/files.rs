@@ -40,20 +40,8 @@ impl FileLock {
         Self::runtime("omarchy-audio-settings.lock".to_owned()).await
     }
     async fn runtime(name: String) -> Result<Self> {
-        let runtime = std::env::var_os("AUDIO_CONTROL_PRIVATE_RUNTIME_DIR")
-            .or_else(|| std::env::var_os("XDG_RUNTIME_DIR"))
-            .ok_or_else(|| Failure::new("unsafe_path", "Private audio runtime is unavailable"))?;
-        let runtime = PathBuf::from(runtime);
-        let metadata = fs::symlink_metadata(&runtime)?;
-        // SAFETY: geteuid has no preconditions.
-        if !runtime.is_absolute()
-            || !metadata.is_dir()
-            || metadata.mode() & 0o022 != 0
-            || metadata.uid() != unsafe { libc::geteuid() }
-        {
-            return Err(Failure::new("unsafe_path", "Audio runtime is not private"));
-        }
-        tokio::task::spawn_blocking(move || Self::acquire(&runtime.join(name)))
+        let path = runtime_directory()?.join(name);
+        tokio::task::spawn_blocking(move || Self::acquire(&path))
             .await
             .map_err(|_| Failure::new("internal_error", "Could not acquire audio lock"))?
     }
@@ -111,6 +99,23 @@ impl FileLock {
         }
         Ok(Self { _file: file })
     }
+}
+
+pub fn runtime_directory() -> Result<PathBuf> {
+    let runtime = std::env::var_os("AUDIO_CONTROL_PRIVATE_RUNTIME_DIR")
+        .or_else(|| std::env::var_os("XDG_RUNTIME_DIR"))
+        .map(PathBuf::from)
+        .ok_or_else(|| Failure::new("unsafe_path", "Private audio runtime is unavailable"))?;
+    let metadata = fs::symlink_metadata(&runtime)?;
+    // SAFETY: geteuid has no preconditions.
+    if !runtime.is_absolute()
+        || !metadata.is_dir()
+        || metadata.mode() & 0o022 != 0
+        || metadata.uid() != unsafe { libc::geteuid() }
+    {
+        return Err(Failure::new("unsafe_path", "Audio runtime is not private"));
+    }
+    Ok(runtime)
 }
 
 // Dotfiles managers commonly symlink the configuration directory. Resolve that

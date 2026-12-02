@@ -20,6 +20,7 @@ Item {
   readonly property var nodeGroups: Model.classifyAudioNodes(nodes)
   readonly property var sinks: nodeGroups.sinks
   readonly property var sources: nodeGroups.sources
+  readonly property var inputLoopbacks: service && service.ready ? service.inputLoopbacks : null
   readonly property var liveSources: buildLiveSources()
   readonly property var playbackStreams: nodeGroups.playbackStreams
   readonly property var recordingStreams: nodeGroups.recordingStreams
@@ -68,13 +69,7 @@ Item {
     var values = []
     for (var i = 0; i < sources.length && i < 512; i++) {
       var node = sources[i]
-      try {
-        if (node && node.ready === true && !!node.audio
-            && Model.nodeName(node) !== "" && Model.isAudioSource(node)
-            && !Model.isMonitorSource(node)
-            && !Model.isInternalAudioNode(Model.nodeName(node), Model.nodeProps(node)))
-          values.push(node)
-      } catch (_error) { }
+      if (Model.usableInputNode(node, inputLoopbacks)) values.push(node)
     }
     return values
   }

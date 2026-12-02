@@ -448,9 +448,45 @@ with tempfile.TemporaryDirectory(prefix='audio-routing-') as temporary, ExitStac
         fixture = (ROOT/'test/fixtures/pipewire.conf').read_text()
         fixture = fixture.replace('audio_test_playback', 'test_follow')
         sink_block = fixture[fixture.index('    { factory = adapter args = {'):fixture.index('    { factory = adapter args = {\n        factory.name = support.null-audio-sink\n        node.name = audio_test_input')]
-        config.write_text(fixture.rsplit(']',1)[0] + sink_block.replace('audio_test_output','audio_test_other_output') + sink_block.replace('audio_test_output','audio_test_third_output') + ']\n')
+        stream_block = fixture[fixture.rindex('    { factory = adapter args = {'):fixture.rindex(']')]
+        fallback_streams = ['test_master_owned', 'test_individually_muted', 'test_reclaimed_mute']
+        config.write_text(fixture.rsplit(']',1)[0]
+            + sink_block.replace('audio_test_output','audio_test_other_output')
+            + sink_block.replace('audio_test_output','audio_test_third_output')
+            + ''.join(stream_block.replace('test_follow', name) for name in fallback_streams) + ']\n')
         pw = launch(['pipewire', '-c', str(config)])
         client.wait_state(lambda s: s.get('graphReady') and s['generation'] != generation)
+
+        # With no downstream sink, master mute must use the stream's own mute control.
+        original_stream = identity('test_master_owned')
+        client.request('node.level', dict(identity=identity('test_individually_muted'), muted=True))
+        assert client.request('audio.mute_all', dict(generation=client.state['generation'], muted=True))['outcome'] == 'applied'
+        assert all(node(name)['audio']['muted'] for name in fallback_streams)
+        reclaimed = identity('test_reclaimed_mute')
+        run('pw-cli', 'set-param', str(reclaimed['id']), 'Props', '{ mute: false }')
+        client.wait_state(lambda s: any(n['id'] == reclaimed['id'] and n['audio']['muted'] is False
+                                        for n in s['nodes']))
+        client.request('node.level', dict(identity=reclaimed, muted=True))
+
+        client.close()
+        stop(backend)
+        backend = launch([str(BINARY)], dict(env, PATH=str(work/'empty-path')))
+        until(path.exists)
+        client = Client(path)
+        cleanup.callback(client.close)
+        client.request('state.subscribe')
+        client.wait_state(lambda s: s.get('graphReady'))
+        restored_stream = identity('test_master_owned')
+        assert restored_stream['generation'] != original_stream['generation']
+        assert restored_stream['serial'] == original_stream['serial']
+        assert client.request('audio.mute_all', dict(generation=client.state['generation'], muted=False, scope='inputs'))['outcome'] == 'applied'
+        assert node('test_master_owned')['audio']['muted'] is True
+        assert client.request('audio.mute_all', dict(generation=client.state['generation'], muted=False))['outcome'] == 'applied'
+        assert node('test_master_owned')['audio']['muted'] is False
+        assert node('test_individually_muted')['audio']['muted'] is True
+        assert node('test_reclaimed_mute')['audio']['muted'] is True
+        print('PASS: master unmute after backend restart restores only its own stream mutes', flush=True)
+
         for key in ('default.audio.sink', 'default.configured.audio.sink'):
             run('pw-metadata', '-n', 'default', '0', key, '{"name":"audio_test_other_output"}', 'Spa:String:JSON')
         run('pw-link', 'test_follow:monitor_FL', 'audio_test_other_output:playback_FL')

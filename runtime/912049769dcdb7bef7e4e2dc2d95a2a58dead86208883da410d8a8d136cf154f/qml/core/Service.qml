@@ -29,6 +29,7 @@ Item {
   property var profiles: []
   property var ports: []
   property var outputs: ({})
+  property var inputLoopbacks: ({})
   property var routes: ({ playback: {}, recording: {}, error: "" })
   readonly property bool busy: state.busy === true
   readonly property bool transactionBusy: busy
@@ -278,6 +279,8 @@ Item {
         if (JSON.stringify(root.ports) !== JSON.stringify(value.ports || [])) root.ports = value.ports || []
         if (JSON.stringify(root.routes) !== JSON.stringify(value.routes || {})) root.routes = value.routes || {}
         if (JSON.stringify(root.outputs) !== JSON.stringify(value.outputs || {})) root.outputs = value.outputs || {}
+        if (JSON.stringify(root.inputLoopbacks) !== JSON.stringify(value.inputLoopbacks || {}))
+          root.inputLoopbacks = value.inputLoopbacks || {}
         root.state = value
       },
       fault: function(message) {

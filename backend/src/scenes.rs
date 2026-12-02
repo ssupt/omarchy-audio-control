@@ -52,10 +52,11 @@ fn resolve<'a>(graph: &'a Graph, direction: &str, name: &str) -> Option<&'a Node
     if !graph.ready {
         return None;
     }
-    let mut matches = graph
-        .nodes
-        .values()
-        .filter(|node| node.name == name && eligible(node, direction));
+    let mut matches = graph.nodes.values().filter(|node| {
+        node.name == name
+            && eligible(node, direction)
+            && native::catalog::input_available(graph, node)
+    });
     let node = matches.next()?;
     if matches.next().is_some() {
         None

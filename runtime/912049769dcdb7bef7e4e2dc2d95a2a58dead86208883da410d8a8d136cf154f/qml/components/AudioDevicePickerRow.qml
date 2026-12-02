@@ -13,7 +13,7 @@ CursorSurface {
   required property string glyph
   required property string label
   required property int deviceCount
-  readonly property bool expandable: deviceCount > 1
+  required property bool expandable
 
   signal claimed(string section, int index)
   signal activated()

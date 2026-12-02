@@ -124,9 +124,13 @@ pub fn endpoint_direction(node: &Node) -> Option<Direction> {
         _ => None,
     }
 }
+pub fn endpoint_available(graph: &Graph, node: &Node, direction: Direction) -> bool {
+    endpoint_direction(node) == Some(direction)
+        && crate::native::catalog::input_available(graph, node)
+}
 pub fn endpoint<'a>(graph: &'a Graph, target: &Identity, direction: Direction) -> Result<&'a Node> {
     let node = native::validate_identity(graph, target)?;
-    if endpoint_direction(node) != Some(direction)
+    if !endpoint_available(graph, node, direction)
         || node.serial.parse::<u64>().is_err()
         || node.name.is_empty()
         || crate::storage::identifier(&json!(node.name), 160) != node.name
@@ -253,7 +257,7 @@ pub fn snapshot(graph: &Graph) -> Value {
             continue;
         }
         match (target(graph, stream, direction), explicit(graph, stream)) {
-            (Ok(Some(target)), Ok(pinned)) if endpoint_direction(target) == Some(direction) => {
+            (Ok(Some(target)), Ok(pinned)) if endpoint_available(graph, target, direction) => {
                 routes[direction.name()][&stream.serial] = json!({"target":target.serial, "mode": if pinned {"override"} else {"default"}});
             }
             (Err(_), _) | (_, Err(_)) => {

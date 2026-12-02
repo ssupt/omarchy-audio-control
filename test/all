@@ -626,6 +626,13 @@ assert.equal(model.outputVolumeNode([{...hardwareOutput, properties:{'object.ser
 assert.equal(model.outputVolumeNode([hardwareOutput], {...selectedDsp, properties:{'object.serial':'301'}}, outputState).id, 30)
 assert.equal(model.outputVolumeNode([hardwareOutput], selectedDsp, null), selectedDsp)
 assert.equal(model.outputVolumeNode(Array(4097).fill(hardwareOutput), selectedDsp, outputState), selectedDsp)
+const dummyOutput = { ...hardwareOutput, id: 8, name: 'auto_null',
+  properties: { 'object.serial': '800', 'wireplumber.is-fallback': 'true' } }
+assert.deepEqual(model.classifyAudioNodes([dummyOutput, hardwareOutput]).sinks, [hardwareOutput])
+assert.equal(model.outputDefaultNode([dummyOutput, selectedDsp, hardwareOutput], dummyOutput, outputState), selectedDsp)
+assert.equal(model.outputDefaultNode([selectedDsp, hardwareOutput], hardwareOutput, outputState), hardwareOutput)
+assert.equal(model.outputDefaultNode([dummyOutput, hardwareOutput], dummyOutput, outputState), null)
+assert.equal(model.outputDefaultNode([selectedDsp, selectedDsp], null, outputState), null)
 const diagnostics = model.normalizeAudioDiagnostics({
   version: 1,
   healthy: true,

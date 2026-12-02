@@ -10,10 +10,27 @@ const TUNING: &str = "omarchy_speaker_tuning";
 
 fn sink(node: &Node) -> bool {
     routing::class(node) == "Audio/Sink"
+        && node.name != "auto_null"
+        && !node
+            .properties
+            .get("wireplumber.is-fallback")
+            .is_some_and(|value| matches!(value.as_str(), "true" | "1"))
         && !node.state.is_empty()
         && !node.name.is_empty()
         && !node.serial.is_empty()
         && storage::identifier(&json!(node.name), 160) == node.name
+}
+
+pub(crate) fn live_output(graph: &Graph, name: &str) -> bool {
+    let mut matches = graph.nodes.values().filter(|node| node.name == name);
+    matches.next().is_some_and(sink) && matches.next().is_none()
+}
+
+pub(crate) fn default_output_needs_refresh(graph: &Graph) -> bool {
+    graph.ready
+        && routing::default_name(graph, routing::Direction::Playback)
+            .is_some_and(|name| !live_output(graph, &name))
+        && graph.nodes.values().any(sink)
 }
 
 fn renderers<'a>(graph: &'a Graph, output: &Node) -> Vec<&'a Node> {
@@ -137,6 +154,59 @@ impl<'a> View<'a> {
             .get(targets.first().unwrap())
             .unwrap_or(output)
     }
+
+    fn mute_target(&self, sink: &'a Node) -> &'a Node {
+        let volume = self.volume(sink);
+        if volume.audio.muted.is_some() && !volume.serial.is_empty() {
+            volume
+        } else {
+            sink
+        }
+    }
+
+    fn playback_mute_targets(
+        &self,
+        stream: &'a Node,
+        outputs: &mut BTreeMap<u32, &'a Node>,
+        sink_targets: &mut BTreeMap<u32, &'a Node>,
+    ) -> bool {
+        let mut pending = vec![stream.id];
+        let mut visited = BTreeSet::new();
+        let mut found_sink = false;
+        let mut unresolved = false;
+        while let Some(id) = pending.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            if let Some(sink) = self.graph.nodes.get(&id).filter(|node| {
+                routing::endpoint_direction(node) == Some(routing::Direction::Playback)
+            }) {
+                found_sink = true;
+                let target = *sink_targets
+                    .entry(id)
+                    .or_insert_with(|| self.mute_target(sink));
+                if target.audio.muted.is_some() && !target.serial.is_empty() {
+                    outputs.insert(target.id, target);
+                } else {
+                    unresolved = true;
+                }
+            } else if let Some(next) = self.forward.get(&id) {
+                pending.extend(next);
+            } else if id != stream.id {
+                unresolved = true;
+            }
+        }
+        if found_sink && !unresolved {
+            return false;
+        }
+        if stream.audio.muted.is_some() && !stream.serial.is_empty() {
+            outputs.insert(stream.id, stream);
+            return false;
+        }
+        // A linked stream with no controllable path may still be audible.
+        self.forward.contains_key(&stream.id) && stream.audio.muted != Some(true)
+    }
+
     fn walk_effects(
         &self,
         id: u32,
@@ -179,6 +249,32 @@ pub struct MasterTargets<'a> {
     pub recording_muted: bool,
 }
 
+impl<'a> MasterTargets<'a> {
+    pub fn nodes(&self, include_outputs: bool) -> impl Iterator<Item = &'a Node> + '_ {
+        self.outputs
+            .values()
+            .filter(move |_| include_outputs)
+            .chain(self.inputs.values())
+            .copied()
+    }
+
+    pub fn unsupported(&self, include_outputs: bool) -> bool {
+        self.unmutable_inputs
+            || (include_outputs && self.unmutable_outputs)
+            || (self.nodes(include_outputs).next().is_none()
+                && (self.default_input_unmutable
+                    || (include_outputs && self.default_output_unmutable)))
+    }
+
+    pub fn any_audible(&self, include_outputs: bool) -> bool {
+        (self.recording_active && !self.recording_muted)
+            || (include_outputs && self.unmutable_outputs)
+            || self
+                .nodes(include_outputs)
+                .any(|node| node.audio.muted == Some(false))
+    }
+}
+
 fn captures_sink_monitor(node: &Node) -> bool {
     node.properties
         .get("stream.capture.sink")
@@ -217,7 +313,7 @@ pub fn master_targets(graph: &Graph) -> MasterTargets<'_> {
     if let Some(default_sink) = routing::default_name(graph, routing::Direction::Playback)
         .and_then(|name| view.sinks.get(name.as_str()).copied())
     {
-        let volume = view.volume(default_sink);
+        let volume = view.mute_target(default_sink);
         if !volume.serial.is_empty() {
             if volume.audio.muted.is_some() {
                 outputs.insert(volume.id, volume);
@@ -231,7 +327,7 @@ pub fn master_targets(graph: &Graph) -> MasterTargets<'_> {
             (names.get(name.as_str()).copied() == Some(1)).then(|| {
                 graph.nodes.values().find(|n| {
                     n.name == name
-                        && routing::endpoint_direction(n) == Some(routing::Direction::Recording)
+                        && routing::endpoint_available(graph, n, routing::Direction::Recording)
                         && !n.serial.is_empty()
                 })
             })?
@@ -243,40 +339,12 @@ pub fn master_targets(graph: &Graph) -> MasterTargets<'_> {
             default_input_unmutable = true;
         }
     }
+    let mut sink_targets = BTreeMap::new();
     for stream in graph.nodes.values() {
         if routing::stream_direction(stream) != Some(routing::Direction::Playback) {
             continue;
         }
-        let mut sinks = Vec::new();
-        for link in graph.links.values().filter(|l| {
-            l.output_node == stream.id && matches!(l.state.as_str(), "Active" | "Paused")
-        }) {
-            if let Some(target) = graph.nodes.get(&link.input_node).filter(|n| {
-                routing::endpoint_direction(n) == Some(routing::Direction::Playback)
-                    && !n.serial.is_empty()
-            }) {
-                let volume = view.volume(target);
-                if !volume.serial.is_empty() {
-                    sinks.push(volume);
-                }
-            }
-        }
-        for sink in &sinks {
-            if sink.audio.muted.is_some() {
-                outputs.insert(sink.id, *sink);
-            }
-        }
-        if sinks.is_empty() {
-            if !stream.serial.is_empty() && stream.audio.muted.is_some() {
-                outputs.insert(stream.id, stream);
-            }
-        } else if sinks.iter().any(|s| s.audio.muted.is_none()) {
-            if !stream.serial.is_empty() && stream.audio.muted.is_some() {
-                outputs.insert(stream.id, stream);
-            } else if stream.audio.muted != Some(true) {
-                unmutable_outputs = true;
-            }
-        }
+        unmutable_outputs |= view.playback_mute_targets(stream, &mut outputs, &mut sink_targets);
     }
     let mut recording_active = false;
     let mut all_recording_silenced = true;
@@ -292,7 +360,7 @@ pub fn master_targets(graph: &Graph) -> MasterTargets<'_> {
             l.input_node == stream.id && matches!(l.state.as_str(), "Active" | "Paused")
         }) {
             if let Some(target) = graph.nodes.get(&link.output_node) {
-                if routing::endpoint_direction(target) == Some(routing::Direction::Recording)
+                if routing::endpoint_available(graph, target, routing::Direction::Recording)
                     && !target.serial.is_empty()
                 {
                     sources.push(target);
@@ -343,17 +411,10 @@ pub fn master_targets(graph: &Graph) -> MasterTargets<'_> {
 
 pub fn master_snapshot(graph: &Graph) -> Value {
     let targets = master_targets(graph);
-    let any_audible = targets
-        .outputs
-        .values()
-        .chain(targets.inputs.values())
-        .any(|node| node.audio.muted == Some(false))
-        || (targets.recording_active && !targets.recording_muted)
-        || targets.unmutable_outputs;
     json!({
         "hasOutput": !targets.outputs.is_empty() || targets.unmutable_outputs,
         "hasInput": !targets.inputs.is_empty() || targets.recording_active,
-        "anyAudible": any_audible,
+        "anyAudible": targets.any_audible(true),
         "recordingActive": targets.recording_active,
         "recordingMuted": targets.recording_muted,
     })
@@ -584,6 +645,55 @@ mod tests {
         assert_eq!(master_snapshot(&g)["anyAudible"], true);
 
         g.nodes.get_mut(&2).unwrap().audio.muted = Some(true);
+        assert_eq!(master_snapshot(&g)["anyAudible"], false);
+    }
+
+    #[test]
+    fn master_mute_follows_filtered_playback_to_a_nondefault_sink() {
+        let mut g = graph();
+        select(&mut g, "alsa_output.speakers");
+        add(&mut g, 10, "player", "Stream/Output/Audio");
+        add(&mut g, 11, "filter", "Audio/Filter");
+        g.nodes.get_mut(&1).unwrap().audio.muted = Some(true);
+        g.nodes.get_mut(&2).unwrap().audio.muted = Some(false);
+        link(&mut g, 10, 11);
+        link(&mut g, 11, 2);
+        for link in g.links.values_mut() {
+            link.state = "Active".into();
+        }
+
+        let targets = master_targets(&g);
+        assert!(targets.outputs.contains_key(&2));
+        assert!(!targets.unsupported(true));
+        assert_eq!(master_snapshot(&g)["anyAudible"], true);
+
+        g.nodes.get_mut(&2).unwrap().audio.muted = Some(true);
+        assert_eq!(master_snapshot(&g)["anyAudible"], false);
+
+        g.nodes.get_mut(&2).unwrap().audio.muted = None;
+        assert!(master_targets(&g).unsupported(true));
+        assert_eq!(master_snapshot(&g)["anyAudible"], true);
+    }
+
+    #[test]
+    fn master_mute_requires_control_for_unresolved_playback_branches() {
+        let mut g = graph();
+        select(&mut g, "alsa_output.speakers");
+        add(&mut g, 10, "player", "Stream/Output/Audio");
+        add(&mut g, 11, "filter", "Audio/Filter");
+        g.nodes.get_mut(&1).unwrap().audio.muted = Some(true);
+        link(&mut g, 10, 1);
+        link(&mut g, 10, 11);
+
+        assert!(master_targets(&g).unsupported(true));
+        assert!(!master_targets(&g).unsupported(false));
+        assert_eq!(master_snapshot(&g)["anyAudible"], true);
+
+        g.nodes.get_mut(&10).unwrap().audio.muted = Some(false);
+        let targets = master_targets(&g);
+        assert!(targets.outputs.contains_key(&10));
+        assert!(!targets.unsupported(true));
+        g.nodes.get_mut(&10).unwrap().audio.muted = Some(true);
         assert_eq!(master_snapshot(&g)["anyAudible"], false);
     }
 

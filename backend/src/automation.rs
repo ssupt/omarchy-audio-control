@@ -122,7 +122,7 @@ pub fn routes(graph: &Graph, rules: &Value) -> Vec<PlannedRoute> {
             .find(|r| r["app"] == app && r["direction"] == direction.name())
         {
             let mut targets = graph.nodes.values().filter(|n| {
-                crate::routing::endpoint_direction(n) == Some(direction)
+                crate::routing::endpoint_available(graph, n, direction)
                     && rule["target"] == n.name
                     && !n.serial.is_empty()
             });
@@ -175,7 +175,7 @@ pub fn routes(graph: &Graph, rules: &Value) -> Vec<PlannedRoute> {
             continue;
         };
         let mut targets = graph.nodes.values().filter(|n| {
-            crate::routing::endpoint_direction(n) == Some(direction)
+            crate::routing::endpoint_available(graph, n, direction)
                 && n.name == default_name
                 && !n.serial.is_empty()
         });

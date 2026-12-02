@@ -17,6 +17,7 @@ use tokio::sync::{Semaphore, oneshot, watch};
 
 mod audio;
 pub mod catalog;
+mod default_output;
 mod device;
 use device::{OwnedDevice, refresh};
 pub mod metadata;
@@ -86,6 +87,8 @@ pub struct MetadataValue {
 pub struct Graph {
     #[serde(skip)]
     pub sequence: u64,
+    #[serde(skip)]
+    pub server_cookie: Option<u32>,
     pub version: String,
     pub generation: String,
     pub revision: u64,
@@ -412,7 +415,11 @@ fn session(
         core.upgrade()
             .unwrap()
             .add_listener_local()
-            .info(move |info| info_graph.borrow_mut().version = info.version().to_owned())
+            .info(move |info| {
+                let mut graph = info_graph.borrow_mut();
+                graph.version = info.version().to_owned();
+                graph.server_cookie = Some(info.cookie());
+            })
             .done(move |id, seq| {
                 if id != pw::core::PW_ID_CORE {
                     return;
@@ -855,6 +862,8 @@ fn session(
             }
         })
     };
+    let _default_output_probe =
+        default_output::watch(main_loop.loop_(), &registry, graph.clone(), tx.clone());
     *sender.lock().unwrap() = Some(command_tx);
     publish(&graph, &tx);
     if !stopping.load(Ordering::Relaxed) {

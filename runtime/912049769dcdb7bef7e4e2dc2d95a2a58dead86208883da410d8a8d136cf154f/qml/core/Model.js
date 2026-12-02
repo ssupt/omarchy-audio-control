@@ -61,6 +61,11 @@ function isInternalAudioNode(name, properties) {
   }
 }
 
+function isFallbackOutput(node) {
+  var fallback = String(nodeProps(node)["wireplumber.is-fallback"] || "")
+  return nodeName(node) === "auto_null" || fallback === "true" || fallback === "1"
+}
+
 function isMonitorSource(node) {
   try {
     if (!node) return false
@@ -68,6 +73,22 @@ function isMonitorSource(node) {
     var properties = nodeProps(node)
     return name.endsWith(".monitor")
       || String(properties["device.class"] || "").toLowerCase() === "monitor"
+  } catch (e) {
+    return false
+  }
+}
+
+function usableInputNode(node, inputLoopbacks) {
+  try {
+    if (!node || node.ready !== true || !node.audio
+        || node.isStream === true || node.isSink === true
+        || nodeName(node) === "" || !isAudioSource(node) || isMonitorSource(node)) return false
+    var props = nodeProps(node)
+    if (isInternalAudioNode(nodeName(node), props)) return false
+    var loopback = String(props["bluez5.loopback"] || "")
+    if (loopback !== "true" && loopback !== "1") return true
+    var serial = nodeSerial(node)
+    return serial !== "" && mapValue(inputLoopbacks, nodeObjectId(node), null) === serial
   } catch (e) {
     return false
   }
@@ -146,7 +167,7 @@ function classifyAudioNodes(nodes) {
           result.recordingStreams.push(node)
         continue
       }
-      if (node.isSink === true && result.sinks.length < 512
+      if (node.isSink === true && result.sinks.length < 512 && !isFallbackOutput(node)
           && !isInternalAudioNode(nodeName(node), nodeProps(node))) result.sinks.push(node)
       else if (result.sources.length < 512 && isAudioSource(node)
           && !isInternalAudioNode(nodeName(node), nodeProps(node)) && !isMonitorSource(node))
@@ -804,8 +825,31 @@ function outputVolumeName(volume, muted) {
   return "Whisper"
 }
 
-// Use the service's source and target identities, not a name from a previous
-// default or a replaced device. Quickshell may observe graph changes first.
+function liveOutputNode(nodes, identity) {
+  if (!nodes || nodes.length > 4096 || !identity || !identity.serial) return null
+  var match = null
+  for (var i = 0; i < nodes.length; i++) {
+    var node = nodes[i]
+    if (nodeObjectId(node) !== String(identity.id)) continue
+    try {
+      if (match || nodeSerial(node) !== identity.serial || node.ready !== true
+          || node.isSink !== true || !node.audio || isFallbackOutput(node)) return null
+      match = node
+    } catch (_error) { return null }
+  }
+  return match
+}
+
+function outputDefaultNode(nodes, selected, outputs) {
+  var live = liveOutputNode(nodes, { id: nodeObjectId(selected), serial: nodeSerial(selected) })
+  if (live) return live
+  // The backend can confirm a new default before Quickshell resolves it.
+  var resolved = outputs && outputs.volume
+  if (!resolved || !resolved.source || !resolved.target
+      || resolved.source.generation !== resolved.target.generation) return null
+  return liveOutputNode(nodes, resolved.source)
+}
+
 function outputVolumeNode(nodes, selected, outputs) {
   var resolved = outputs && outputs.volume
   if (!resolved || !selected || !resolved.source || !resolved.target) return selected
@@ -813,18 +857,7 @@ function outputVolumeNode(nodes, selected, outputs) {
   var target = resolved.target
   if (source.generation !== target.generation || nodeObjectId(selected) !== String(source.id)
       || nodeSerial(selected) !== source.serial) return selected
-  if (!nodes || nodes.length > 4096) return selected
-  var values = listSnapshot(nodes)
-  var match = null
-  for (var i = 0; i < values.length; i++) {
-    var node = values[i]
-    if (nodeObjectId(node) !== String(target.id) || nodeSerial(node) !== target.serial) continue
-    try {
-      if (match || node.ready !== true || !node.isSink || !node.audio) return selected
-      match = node
-    } catch (_error) { return selected }
-  }
-  return match || selected
+  return liveOutputNode(nodes, target) || selected
 }
 
 function audioProfileLabel(profile, bluetooth) {
@@ -1394,6 +1427,8 @@ if (typeof module !== "undefined") {
     balanceValue: balanceValue,
     audioMeterLevel: audioMeterLevel,
     outputVolumeName: outputVolumeName,
+    outputDefaultNode: outputDefaultNode,
+    usableInputNode: usableInputNode,
     outputVolumeNode: outputVolumeNode,
     audioProfileLabel: audioProfileLabel,
     audioProfileOptions: audioProfileOptions,

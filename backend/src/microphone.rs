@@ -64,10 +64,8 @@ pub async fn run(
             .as_ref()
             .ok_or_else(|| Failure::new("invalid_params", "Microphone identity is required"))?;
         let source = native::validate_identity(&initial_graph, identity)?;
-        if source
-            .properties
-            .get("media.class")
-            .is_none_or(|v| v != "Audio/Source")
+        if crate::routing::class(source) != "Audio/Source"
+            || !native::catalog::input_available(&initial_graph, source)
             || source.name.ends_with(".monitor")
             || source
                 .properties
@@ -127,10 +125,9 @@ pub async fn run(
         }
         if let Some(identity) = &identity {
             if native::validate_identity(live, identity).is_err()
-                || live
-                    .nodes
-                    .get(&identity.id)
-                    .is_some_and(|n| n.audio.muted != Some(false))
+                || live.nodes.get(&identity.id).is_some_and(|n| {
+                    n.audio.muted != Some(false) || !native::catalog::input_available(live, n)
+                })
             {
                 return true;
             }
