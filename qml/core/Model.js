@@ -115,12 +115,20 @@ function inputPeakSupported(node) {
   }
 }
 
-// Visualizers and system-audio recorders capture a sink's monitor, not a
-// microphone, so they must not count as microphone use.
+function isMonitorStream(node) {
+  try {
+    var properties = nodeProps(node)
+    var monitor = String(properties["stream.monitor"])
+    return monitor === "true" || monitor === "1" || properties["media.category"] === "Monitor"
+  } catch (e) {
+    return false
+  }
+}
+
 function capturesSinkMonitor(node) {
   try {
-    var value = nodeProps(node)["stream.capture.sink"]
-    return value === true || String(value) === "true"
+    var capture = String(nodeProps(node)["stream.capture.sink"])
+    return capture === "true" || capture === "1"
   } catch (e) {
     return false
   }
@@ -128,7 +136,7 @@ function capturesSinkMonitor(node) {
 
 function microphoneRecordingStreams(streams) {
   var values = Array.isArray(streams) ? streams : []
-  return values.filter(function(node) { return !capturesSinkMonitor(node) })
+  return values.filter(function(node) { return !isMonitorStream(node) && !capturesSinkMonitor(node) })
 }
 
 // Keep PipeWire classification in one place so every surface excludes the
@@ -1021,21 +1029,16 @@ function recordingInputOptions(inputs, defaultInput, labelFor) {
     "Follow default input", "Always use ", labelFor)
 }
 
-// "Follow default" and "Always use the current default" are different
-// policies, but they are not different destinations while only one endpoint
-// exists. Count target serials instead of menu rows so playback/recording rows
-// do not advertise a route picker that cannot move the stream anywhere.
-function streamRouteDestinationCount(options) {
+function streamCanChangeDestination(options, targetSerial) {
+  if (targetSerial === "") return false
   var values = options && typeof options.length === "number" ? options : []
-  var seen = []
   for (var i = 0; i < values.length && i < 513; i++) {
     var option = values[i]
     var raw = option && typeof option === "object" ? option.value : option
     var parsed = parseStreamOutputOption(raw)
-    if (parsed.sink !== "" && seen.indexOf(parsed.sink) === -1)
-      seen.push(parsed.sink)
+    if (parsed.sink !== "" && parsed.sink !== targetSerial) return true
   }
-  return seen.length
+  return false
 }
 
 function parseStreamOutputOption(value) {
@@ -1441,7 +1444,7 @@ if (typeof module !== "undefined") {
     uniqueNodeSerial: uniqueNodeSerial,
     streamOutputOptions: streamOutputOptions,
     recordingInputOptions: recordingInputOptions,
-    streamRouteDestinationCount: streamRouteDestinationCount,
+    streamCanChangeDestination: streamCanChangeDestination,
     parseStreamOutputOption: parseStreamOutputOption,
     nodeLabel: nodeLabel,
     isHeadphones: isHeadphones,

@@ -54,9 +54,8 @@ CursorSurface {
   readonly property string routeOptionValue: routeMode !== "" && targetSerial !== ""
     ? routeMode + ":" + targetSerial : ""
   readonly property bool routeIsExplicit: routeMode === "override"
-  readonly property bool routeMenuAvailable: Model.streamRouteDestinationCount(
-    root.routeOptions) > 1
-    && root.targetSerial !== ""
+  readonly property bool routeMenuAvailable: Model.streamCanChangeDestination(
+    root.routeOptions, root.targetSerial)
 
   implicitHeight: streamColumn.implicitHeight + Style.spacing.xl
 

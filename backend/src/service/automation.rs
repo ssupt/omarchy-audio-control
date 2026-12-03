@@ -1,7 +1,9 @@
 //! Subscription-owned reconciliation. Lock retries never replay uncertain changes.
 use super::{Busy, Service};
+use crate::automation::PlannedRoute;
 use crate::files::FileLock;
-use serde_json::json;
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 impl Service {
@@ -12,9 +14,10 @@ impl Service {
         tokio::spawn(async move {
             let mut signature = String::new();
             let mut groups = String::new();
-            let mut attempted = std::collections::BTreeSet::new();
+            let mut attempted = BTreeSet::new();
             let mut retry = None;
-            loop {
+            let mut paused = false;
+            'reconcile: loop {
                 tokio::select! {
                     result = users.changed() => if result.is_err() {return},
                     result = state.changed() => if result.is_err() {return},
@@ -28,6 +31,7 @@ impl Service {
                     signature.clear();
                     groups.clear();
                     attempted.clear();
+                    paused = false;
                     continue;
                 }
                 let Some(service) = weak.upgrade() else {
@@ -39,10 +43,12 @@ impl Service {
                 // A profile can replace a Bluetooth sink several times. Wait
                 // until the output inventory stops changing before asking
                 // Pulse to enumerate it for output-group reconciliation.
-                let mut output_signature = crate::automation::group_signature(
-                    &native.snapshot(),
-                    &state.borrow_and_update()["stores"]["rules"],
-                );
+                let Some(mut output_signature) = readable_rules(&state.borrow_and_update())
+                    .map(|rules| crate::automation::group_signature(&native.snapshot(), rules))
+                else {
+                    paused = true;
+                    continue;
+                };
                 let mut quiet_until =
                     tokio::time::Instant::now() + std::time::Duration::from_millis(600);
                 loop {
@@ -50,10 +56,12 @@ impl Service {
                         _ = tokio::time::sleep_until(quiet_until) => break,
                         changed = state.changed() => {
                             if changed.is_err() { return; }
-                            let next = crate::automation::group_signature(
-                                &native.snapshot(),
-                                &state.borrow_and_update()["stores"]["rules"],
-                            );
+                            let Some(next) = readable_rules(&state.borrow_and_update())
+                                .map(|rules| crate::automation::group_signature(&native.snapshot(), rules))
+                            else {
+                                paused = true;
+                                continue 'reconcile;
+                            };
                             if next != output_signature {
                                 output_signature = next;
                                 quiet_until = tokio::time::Instant::now()
@@ -64,12 +72,20 @@ impl Service {
                 }
                 let snapshot = state.borrow_and_update().clone();
                 let graph = native.snapshot();
-                if !graph.ready || !snapshot["stores"]["rules"].is_object() {
+                let Some(rules) = readable_rules(&snapshot) else {
+                    paused = true;
+                    continue;
+                };
+                if paused {
+                    signature.clear();
+                    groups.clear();
+                    paused = false;
+                }
+                if !graph.ready {
                     continue;
                 }
-                let next = crate::automation::signature(&graph, &snapshot["stores"]["rules"]);
-                let next_groups =
-                    crate::automation::group_signature(&graph, &snapshot["stores"]["rules"]);
+                let next = crate::automation::signature(&graph, rules);
+                let next_groups = crate::automation::group_signature(&graph, rules);
                 if next == signature && next_groups == groups {
                     continue;
                 }
@@ -80,16 +96,17 @@ impl Service {
                 // Resolve again after the queue barrier: a scene can replace nodes.
                 let graph = native.snapshot();
                 let snapshot = service.state.borrow().clone();
-                let rules = &snapshot["stores"]["rules"];
+                let Some(rules) = readable_rules(&snapshot) else {
+                    paused = true;
+                    continue;
+                };
                 if !graph.ready || *users.borrow() == 0 {
                     continue;
                 }
                 let next_signature = crate::automation::signature(&graph, rules);
                 let next_groups = crate::automation::group_signature(&graph, rules);
                 let routes = crate::automation::routes(&graph, rules);
-                let keys: std::collections::BTreeSet<_> =
-                    routes.iter().map(|route| route.key.clone()).collect();
-                attempted.retain(|key| keys.contains(key));
+                let routes_attempted = all_routes_attempted(&routes, &mut attempted);
                 let has_group_work = rules["outputGroups"]
                     .as_array()
                     .is_some_and(|g| !g.is_empty())
@@ -101,7 +118,7 @@ impl Service {
                     service.clear_pending_groups();
                 }
                 let reconcile = next_groups != groups && has_group_work;
-                if !reconcile && routes.iter().all(|route| attempted.contains(&route.key)) {
+                if !reconcile && routes_attempted {
                     signature = next_signature;
                     groups = next_groups;
                     continue;
@@ -136,7 +153,10 @@ impl Service {
                 }
                 let graph = native.snapshot();
                 let snapshot = service.state.borrow().clone();
-                let rules = &snapshot["stores"]["rules"];
+                let Some(rules) = readable_rules(&snapshot) else {
+                    paused = true;
+                    continue;
+                };
                 if !graph.ready || *users.borrow() == 0 {
                     continue;
                 }
@@ -167,7 +187,8 @@ impl Service {
                 let mut pending_tracker = PendingClearTracker::default();
                 let mut route_iter = routes.into_iter();
                 while let Some(route) = route_iter.next() {
-                    if *users.borrow() == 0 || started.elapsed().as_secs() > 60 {
+                    paused = readable_rules(&service.state.borrow()).is_none();
+                    if paused || *users.borrow() == 0 || started.elapsed().as_secs() > 60 {
                         pending_tracker.record_incomplete(route.clear_pending);
                         for remaining in route_iter {
                             pending_tracker.record_incomplete(remaining.clear_pending);
@@ -226,9 +247,13 @@ impl Service {
                 }
                 let final_graph = native.snapshot();
                 let final_snapshot = service.state.borrow().clone();
-                if final_graph.ready && final_snapshot["stores"]["rules"].is_object() {
-                    let final_rules = &final_snapshot["stores"]["rules"];
-                    if should_advance_signature(&final_graph, final_rules, &attempted) {
+                let Some(final_rules) = readable_rules(&final_snapshot) else {
+                    paused = true;
+                    continue;
+                };
+                if !paused && final_graph.ready {
+                    let final_routes = crate::automation::routes(&final_graph, final_rules);
+                    if all_routes_attempted(&final_routes, &mut attempted) {
                         signature = crate::automation::signature(&final_graph, final_rules);
                     }
                 }
@@ -237,10 +262,15 @@ impl Service {
     }
 }
 
+fn readable_rules(snapshot: &Value) -> Option<&Value> {
+    let rules = &snapshot["stores"]["rules"];
+    (rules.is_object() && snapshot["storeErrors"]["rules"].is_null()).then_some(rules)
+}
+
 #[derive(Default)]
 struct PendingClearTracker {
-    succeeded: std::collections::BTreeSet<(String, String)>,
-    incomplete: std::collections::BTreeSet<(String, String)>,
+    succeeded: BTreeSet<(String, String)>,
+    incomplete: BTreeSet<(String, String)>,
 }
 
 impl PendingClearTracker {
@@ -264,21 +294,17 @@ impl PendingClearTracker {
     }
 }
 
-fn should_advance_signature(
-    graph: &crate::native::Graph,
-    rules: &serde_json::Value,
-    attempted: &std::collections::BTreeSet<String>,
-) -> bool {
-    crate::automation::routes(graph, rules)
-        .iter()
-        .all(|route| attempted.contains(&route.key))
+fn all_routes_attempted(routes: &[PlannedRoute], attempted: &mut BTreeSet<String>) -> bool {
+    let active_keys: BTreeSet<_> = routes.iter().map(|route| route.key.as_str()).collect();
+    attempted.retain(|key| active_keys.contains(key.as_str()));
+    active_keys.len() == attempted.len()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::native::{Graph, MetadataValue, Node};
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
 
     #[test]
     fn pending_clear_tracker_requires_every_stream_for_an_app_to_succeed() {
@@ -290,7 +316,7 @@ mod tests {
     }
 
     #[test]
-    fn signature_does_not_advance_when_new_streams_have_unattempted_routes() {
+    fn route_attempts_expire_when_the_plan_no_longer_contains_them() {
         let mut graph = Graph {
             connected: true,
             ready: true,
@@ -340,9 +366,12 @@ mod tests {
             "outputGroups": []
         });
         let mut attempted = BTreeSet::new();
-        assert!(!should_advance_signature(&graph, &rules, &attempted));
-        let key = crate::automation::routes(&graph, &rules)[0].key.clone();
-        attempted.insert(key);
-        assert!(should_advance_signature(&graph, &rules, &attempted));
+        let routes = crate::automation::routes(&graph, &rules);
+        assert_eq!(routes.len(), 1);
+        assert!(!all_routes_attempted(&routes, &mut attempted));
+        attempted.insert(routes[0].key.clone());
+        assert!(all_routes_attempted(&routes, &mut attempted));
+        assert!(all_routes_attempted(&[], &mut attempted));
+        assert!(!all_routes_attempted(&routes, &mut attempted));
     }
 }

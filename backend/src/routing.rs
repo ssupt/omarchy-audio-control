@@ -1,6 +1,6 @@
 //! Application targets use WirePlumber metadata; live links confirm the result.
 use crate::native::metadata::{self, Batch, Change};
-use crate::native::{self, Graph, Handle, Identity, MetadataValue, Node};
+use crate::native::{self, Graph, Handle, Identity, MetadataValue, Node, catalog};
 use crate::protocol::{Failure, Result};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -124,14 +124,17 @@ pub fn endpoint_direction(node: &Node) -> Option<Direction> {
         _ => None,
     }
 }
-pub fn endpoint_available(graph: &Graph, node: &Node, direction: Direction) -> bool {
+fn endpoint_live(graph: &Graph, node: &Node, direction: Direction) -> bool {
     endpoint_direction(node) == Some(direction)
-        && crate::native::catalog::input_available(graph, node)
+        && (direction == Direction::Playback || catalog::input_available(graph, node))
+}
+pub fn endpoint_available(graph: &Graph, node: &Node, direction: Direction) -> bool {
+    endpoint_live(graph, node, direction)
+        && (direction == Direction::Recording || catalog::output_available(graph, node))
 }
 pub fn route_available(graph: &Graph, node: &Node, direction: Direction, mode: Mode) -> bool {
     if mode == Mode::Override && direction == Direction::Recording {
-        endpoint_direction(node) == Some(direction)
-            && crate::native::catalog::input_route_available(graph, node)
+        endpoint_direction(node) == Some(direction) && catalog::input_route_available(graph, node)
     } else {
         endpoint_available(graph, node, direction)
     }
@@ -290,7 +293,7 @@ pub fn snapshot(graph: &Graph) -> Value {
             continue;
         }
         match (target(graph, stream, direction), explicit(graph, stream)) {
-            (Ok(Some(target)), Ok(pinned)) if endpoint_available(graph, target, direction) => {
+            (Ok(Some(target)), Ok(pinned)) if endpoint_live(graph, target, direction) => {
                 routes[direction.name()][&stream.serial] = json!({"target":target.serial, "mode": if pinned {"override"} else {"default"}});
             }
             (Err(_), _) | (_, Err(_)) => {
@@ -382,13 +385,19 @@ fn located(
     stream: &Identity,
     expected: Option<&Identity>,
     direction: Direction,
+    confirm_available: bool,
 ) -> Result<bool> {
     let node = native::validate_identity(graph, stream)?;
     if let Some(expected) = expected {
         let endpoint = checked_endpoint(graph, expected, direction)?;
-        // A link to the Bluetooth loopback requests a profile switch. Capture
-        // is ready only when WirePlumber has enabled an input-capable profile.
-        if !endpoint_available(graph, endpoint, direction) {
+        // A Bluetooth loopback link can precede its capture-capable profile.
+        // Rollback can restore an existing playback link despite lost ports.
+        let available = if confirm_available {
+            endpoint_available(graph, endpoint, direction)
+        } else {
+            endpoint_live(graph, endpoint, direction)
+        };
+        if !available {
             return Ok(false);
         }
     }
@@ -438,7 +447,13 @@ pub async fn set(native: &Handle, params: &Set) -> Result<()> {
                     "Application target changed during routing",
                 ));
             }
-            located(graph, &params.identity, Some(&params.target), direction)
+            located(
+                graph,
+                &params.identity,
+                Some(&params.target),
+                direction,
+                true,
+            )
         })
         .await
         .map_err(|e| Failure::unknown(e.message))
@@ -476,7 +491,7 @@ pub async fn set(native: &Handle, params: &Set) -> Result<()> {
                     return Ok(true);
                 }
                 Ok(rollback.confirmed(graph)
-                    && located(graph, &params.identity, previous.as_ref(), direction)?)
+                    && located(graph, &params.identity, previous.as_ref(), direction, false)?)
             })
             .await
         }

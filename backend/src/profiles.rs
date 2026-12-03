@@ -128,17 +128,7 @@ fn counts_ready(nodes: &[Saved], guard: &Guard) -> bool {
         }
     })
 }
-fn restore_patch(old: &[Saved], new: &Saved, index: usize) -> AudioPatch {
-    let same_direction: Vec<_> = old
-        .iter()
-        .filter(|n| class(&n.node) == class(&new.node))
-        .collect();
-    let source = same_direction
-        .iter()
-        .find(|n| n.node.name == new.node.name)
-        .copied()
-        .or_else(|| same_direction.get(index).copied());
-    let source = source.unwrap_or(new);
+fn restore_patch(source: &Saved, new: &Saved) -> AudioPatch {
     let volumes = if source.node.audio.volumes.is_empty() || new.node.audio.volumes.is_empty() {
         None
     } else if source.node.audio.volumes.len() == new.node.audio.volumes.len() {
@@ -153,6 +143,29 @@ fn restore_patch(old: &[Saved], new: &Saved, index: usize) -> AudioPatch {
         muted: source.node.audio.muted,
         volumes,
     }
+}
+fn restore_patches<'a>(old: &[Saved], new: &'a [Saved]) -> Vec<(&'a Saved, AudioPatch)> {
+    let mut patches = vec![];
+    for direction in ["Audio/Sink", "Audio/Source"] {
+        let mut remaining: Vec<_> = old.iter().filter(|n| class(&n.node) == direction).collect();
+        let endpoints: Vec<_> = new.iter().filter(|n| class(&n.node) == direction).collect();
+        // Reserve every name match before pairing the remaining endpoints in graph order.
+        let exact: Vec<_> = endpoints
+            .iter()
+            .map(|node| {
+                remaining
+                    .iter()
+                    .position(|source| source.node.name == node.node.name)
+                    .map(|index| remaining.remove(index))
+            })
+            .collect();
+        let mut remaining = remaining.into_iter();
+        patches.extend(endpoints.into_iter().zip(exact).map(|(node, source)| {
+            let source = source.or_else(|| remaining.next()).unwrap_or(node);
+            (node, restore_patch(source, node))
+        }));
+    }
+    patches
 }
 struct Transition<'a> {
     native: &'a Handle,
@@ -340,26 +353,18 @@ impl<'a> Transition<'a> {
     }
     async fn restore(&self, old: &[Saved], new: &[Saved], guard: &Guard) -> Result<()> {
         self.mute(new, guard).await?;
-        let mut patches = vec![];
-        for direction in ["Audio/Sink", "Audio/Source"] {
-            for (index, node) in new
-                .iter()
-                .filter(|n| class(&n.node) == direction)
-                .enumerate()
-            {
-                let patch = restore_patch(old, node, index);
-                if patch.volumes.is_some() {
-                    self.patch(
-                        node,
-                        AudioPatch {
-                            muted: Some(true),
-                            volumes: patch.volumes.clone(),
-                        },
-                        Some(guard),
-                    )
-                    .await?;
-                }
-                patches.push((node, patch));
+        let patches = restore_patches(old, new);
+        for (node, patch) in &patches {
+            if patch.volumes.is_some() {
+                self.patch(
+                    node,
+                    AudioPatch {
+                        muted: Some(true),
+                        volumes: patch.volumes.clone(),
+                    },
+                    Some(guard),
+                )
+                .await?;
             }
         }
         // Every endpoint's level is restored before any endpoint is unmuted.
@@ -579,21 +584,37 @@ mod tests {
     fn restore_matches_names_before_order_and_preserves_direction_and_channels() {
         let old = vec![
             node("speaker", "Audio/Sink", &[0.2, 0.3], false),
+            node("other-speaker", "Audio/Sink", &[0.9], true),
             node("mic-a", "Audio/Source", &[0.4], false),
             node("mic-b", "Audio/Source", &[0.7], true),
         ];
-        let new = node("mic-b", "Audio/Source", &[1., 1.], false);
-        let patch = restore_patch(&old, &new, 0);
-        assert_eq!(patch.volumes, Some(vec![0.7, 0.7]));
-        assert_eq!(patch.muted, Some(true));
-        let renamed = node("headphones", "Audio/Sink", &[1.], true);
-        let patch = restore_patch(&old, &renamed, 0);
-        assert_eq!(patch.volumes, Some(vec![0.2]));
-        assert_eq!(patch.muted, Some(false));
-        let extra = node("mic-c", "Audio/Source", &[0.6], true);
-        let patch = restore_patch(&old, &extra, 2);
-        assert_eq!(patch.volumes, Some(vec![0.6]));
-        assert_eq!(patch.muted, Some(true));
+        let new = vec![
+            node("mic-b", "Audio/Source", &[1., 1.], false),
+            node("mic-c", "Audio/Source", &[1.], true),
+            node("headphones", "Audio/Sink", &[1.], false),
+            node("speaker", "Audio/Sink", &[1.], true),
+            node("mic-d", "Audio/Source", &[0.6], true),
+        ];
+        let patches: Vec<_> = restore_patches(&old, &new)
+            .into_iter()
+            .map(|(node, patch)| {
+                (
+                    node.node.name.as_str(),
+                    patch.volumes.unwrap(),
+                    patch.muted.unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            patches,
+            vec![
+                ("headphones", vec![0.9], true),
+                ("speaker", vec![0.2], false),
+                ("mic-b", vec![0.7, 0.7], true),
+                ("mic-c", vec![0.4], false),
+                ("mic-d", vec![0.6], true),
+            ]
+        );
     }
     #[test]
     fn rollback_live_endpoints_include_nodes_with_out_of_range_volumes() {

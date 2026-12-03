@@ -34,7 +34,8 @@ pub fn signature(graph: &Graph, rules: &Value) -> String {
                 n.name,
                 class(n),
                 app(n),
-                !n.state.is_empty()
+                !n.state.is_empty(),
+                class(n) != "Audio/Sink" || crate::native::catalog::output_available(graph, n)
             ])
         })
         .collect();

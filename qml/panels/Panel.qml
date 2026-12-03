@@ -369,7 +369,7 @@ Panel {
     return root.outputSinkRouteAvailable(node)
   })
   readonly property var streamOutputOptions: Model.streamOutputOptions(
-    streamRouteSinks, sink, routeNodeLabel)
+    streamRouteSinks, outputSinkRouteAvailable(sink) ? sink : null, routeNodeLabel)
   readonly property var recordingInputOptions: Model.recordingInputOptions(
     routingSources, source, nodeLabel)
 

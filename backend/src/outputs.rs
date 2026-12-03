@@ -349,27 +349,30 @@ pub fn master_targets(graph: &Graph) -> MasterTargets<'_> {
     let mut recording_active = false;
     let mut all_recording_silenced = true;
     for stream in graph.nodes.values() {
-        if routing::stream_direction(stream) != Some(routing::Direction::Recording)
-            || captures_sink_monitor(stream)
-        {
+        if routing::stream_direction(stream) != Some(routing::Direction::Recording) {
             continue;
         }
         let mut sources = Vec::new();
-        let mut captures_monitor = false;
+        let mut captures_monitor = captures_sink_monitor(stream);
+        let mut unresolved = false;
         for link in graph.links.values().filter(|l| {
             l.input_node == stream.id && matches!(l.state.as_str(), "Active" | "Paused")
         }) {
-            if let Some(target) = graph.nodes.get(&link.output_node) {
-                if routing::endpoint_available(graph, target, routing::Direction::Recording)
-                    && !target.serial.is_empty()
+            match graph.nodes.get(&link.output_node) {
+                Some(target) if is_monitor_or_sink(target) => captures_monitor = true,
+                Some(target)
+                    if routing::endpoint_available(
+                        graph,
+                        target,
+                        routing::Direction::Recording,
+                    ) && !target.serial.is_empty() =>
                 {
                     sources.push(target);
-                } else if is_monitor_or_sink(target) {
-                    captures_monitor = true;
                 }
+                _ => unresolved = true,
             }
         }
-        if sources.is_empty() && captures_monitor {
+        if captures_monitor && sources.is_empty() && !unresolved {
             continue;
         }
         recording_active = true;
@@ -378,7 +381,8 @@ pub fn master_targets(graph: &Graph) -> MasterTargets<'_> {
                 inputs.insert(source.id, *source);
             }
         }
-        let needs_stream = sources.is_empty() || sources.iter().any(|s| s.audio.muted.is_none());
+        let needs_stream =
+            unresolved || sources.is_empty() || sources.iter().any(|s| s.audio.muted.is_none());
         if needs_stream {
             if !stream.serial.is_empty() && stream.audio.muted.is_some() {
                 inputs.insert(stream.id, stream);
@@ -387,7 +391,7 @@ pub fn master_targets(graph: &Graph) -> MasterTargets<'_> {
             }
         }
         let stream_silenced = stream.audio.muted == Some(true)
-            || (!sources.is_empty() && sources.iter().all(|s| s.audio.muted == Some(true)));
+            || (!needs_stream && sources.iter().all(|s| s.audio.muted == Some(true)));
         if !stream_silenced {
             all_recording_silenced = false;
         }
@@ -778,5 +782,56 @@ mod tests {
         assert!(!targets.recording_muted);
         assert_eq!(master_snapshot(&g)["anyAudible"], true);
         assert_eq!(master_snapshot(&g)["recordingMuted"], false);
+    }
+
+    #[test]
+    fn master_mute_requires_recorder_fallback_for_unresolved_input_branches() {
+        let mut g = graph();
+        add(&mut g, 10, "microphone", "Audio/Source");
+        add(&mut g, 11, "recorder", "Stream/Input/Audio");
+        add(&mut g, 12, "filter", "Audio/Filter");
+        add(&mut g, 13, "speakers.monitor", "Audio/Source");
+        g.nodes.get_mut(&10).unwrap().audio.muted = Some(true);
+        link(&mut g, 10, 11);
+        link(&mut g, 13, 11);
+        let targets = master_targets(&g);
+        assert!(targets.recording_muted);
+        assert!(!targets.inputs.contains_key(&11));
+
+        for unresolved in [12, 14] {
+            link(&mut g, unresolved, 11);
+            g.nodes.get_mut(&11).unwrap().audio.muted = None;
+            let targets = master_targets(&g);
+            assert!(targets.unsupported(false));
+            assert!(targets.any_audible(false));
+            assert!(!targets.recording_muted);
+
+            g.nodes.get_mut(&11).unwrap().audio.muted = Some(false);
+            let targets = master_targets(&g);
+            assert!(targets.inputs.contains_key(&10));
+            assert!(targets.inputs.contains_key(&11));
+            assert!(!targets.unsupported(false));
+            assert!(!targets.recording_muted);
+
+            g.nodes.get_mut(&11).unwrap().audio.muted = Some(true);
+            assert!(master_targets(&g).recording_muted);
+            g.links.retain(|_, l| l.output_node != unresolved);
+        }
+
+        g.links.clear();
+        link(&mut g, 13, 11);
+        g.nodes
+            .get_mut(&11)
+            .unwrap()
+            .properties
+            .insert("stream.capture.sink".into(), "true".into());
+        assert!(!master_targets(&g).recording_active);
+
+        link(&mut g, 14, 11);
+        g.nodes.get_mut(&11).unwrap().audio.muted = Some(false);
+        let targets = master_targets(&g);
+        assert!(targets.recording_active);
+        assert!(targets.inputs.contains_key(&11));
+        assert!(!targets.recording_muted);
     }
 }

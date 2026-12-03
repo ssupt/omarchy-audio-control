@@ -2,6 +2,7 @@
 //! barrier and the companion-compatible lock until verification completes.
 use crate::native::{self, AudioPatch, Graph, Handle, Identity, Node};
 use crate::protocol::{Failure, Result};
+use crate::routing::{self, Direction};
 use crate::storage::normalize_scene;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
@@ -13,20 +14,14 @@ enum StepOutcome {
     PersistenceFailed,
 }
 
-fn class(node: &Node) -> &str {
-    node.properties
-        .get("media.class")
-        .map(String::as_str)
-        .unwrap_or("")
-}
 fn eligible(node: &Node, direction: &str) -> bool {
     let name = node.name.to_ascii_lowercase();
-    class(node)
-        == if direction == "output" {
-            "Audio/Sink"
-        } else {
-            "Audio/Source"
-        }
+    let has_direction = if direction == "output" {
+        routing::class(node) == "Audio/Sink"
+    } else {
+        routing::endpoint_direction(node) == Some(Direction::Recording)
+    };
+    has_direction
         && !node.serial.is_empty()
         && !node.audio.volumes.is_empty()
         && name != "quickshell"
@@ -200,6 +195,34 @@ fn default_name(graph: &Graph, direction: &str) -> String {
         .unwrap_or_default()
 }
 
+fn capture_device(graph: &Graph, node: &Node, overdrive: bool) -> Option<Value> {
+    let (direction, muted) = if routing::class(node) == "Audio/Sink" {
+        ("output", false)
+    } else {
+        ("input", node.audio.muted?)
+    };
+    if resolve(graph, direction, &node.name)?.id != node.id {
+        return None;
+    }
+    let balance = stereo(node)
+        .map(|(l, r)| {
+            let (l, r) = (node.audio.volumes[l], node.audio.volumes[r]);
+            if l.max(r) == 0.0 {
+                0.0
+            } else {
+                (r - l) / l.max(r)
+            }
+        })
+        .unwrap_or(0.0);
+    let limit = if direction == "output" && !overdrive {
+        1.0
+    } else {
+        1.5
+    };
+    Some(json!({"name": node.name, "direction": direction,
+        "volume": peak(&node.audio.volumes).min(limit), "muted": muted, "balance": balance}))
+}
+
 pub fn capture(
     native: &Handle,
     rules: Option<&Value>,
@@ -211,17 +234,12 @@ pub fn capture(
         return Err(Failure::new("busy", "Audio device information is updating"));
     }
     let (profiles, ports) = native::catalog::snapshot(&graph);
-    let devices: Vec<_> = graph.nodes.values().filter_map(|node| {
-        let direction = if class(node) == "Audio/Sink" { "output" } else { "input" };
-        resolve(&graph, direction, &node.name)?;
-        let balance = stereo(node).map(|(l,r)| {
-            let (l,r) = (node.audio.volumes[l], node.audio.volumes[r]);
-            if l.max(r) == 0.0 { 0.0 } else { (r-l) / l.max(r) }
-        }).unwrap_or(0.0);
-        Some(json!({"name": node.name, "direction": direction,
-            "volume": peak(&node.audio.volumes).min(if direction == "output" && !overdrive { 1.0 } else { 1.5 }),
-            "muted": direction == "input" && node.audio.muted == Some(true), "balance": balance}))
-    }).take(64).collect();
+    let devices: Vec<_> = graph
+        .nodes
+        .values()
+        .filter_map(|node| capture_device(&graph, node, overdrive))
+        .take(64)
+        .collect();
     let ports: Vec<_> = ports.as_array().ok_or_else(|| Failure::new("capture_failed", "Invalid port list"))?.iter()
         .map(|p| json!({"direction":p["direction"], "endpoint":p["endpoint"], "value":p["activePort"]})).collect();
     let profiles: Vec<_> = profiles
@@ -577,6 +595,48 @@ mod tests {
             properties: BTreeMap::from([("media.class".into(), class.into())]),
             ..Node::default()
         }
+    }
+
+    #[test]
+    fn capture_saves_verified_sources_with_known_mutes() {
+        let mut graph = Graph {
+            connected: true,
+            ready: true,
+            ..Graph::default()
+        };
+        let mut mic = node(1, "usb", "Audio/Source");
+        mic.audio.volumes = vec![0.8];
+        graph.nodes.insert(1, mic);
+        let mut virtual_mic = node(2, "processed-mic", "Audio/Source/Virtual");
+        virtual_mic.audio.volumes = vec![0.6];
+        virtual_mic.audio.muted = Some(true);
+        graph.nodes.insert(2, virtual_mic);
+        let mut internal = node(3, "processed-mic", "Audio/Source/Virtual");
+        internal.audio.volumes = vec![0.2];
+        internal.audio.muted = Some(false);
+        internal
+            .properties
+            .insert("application.id".into(), "ssupt.audio-control".into());
+        graph.nodes.insert(3, internal);
+
+        let captured: Vec<_> = graph
+            .nodes
+            .values()
+            .filter_map(|node| capture_device(&graph, node, false))
+            .collect();
+        assert_eq!(
+            captured,
+            vec![
+                json!({"name": "processed-mic", "direction": "input", "volume": 0.6,
+                "muted": true, "balance": 0.0})
+            ]
+        );
+        let mic = graph.nodes.get_mut(&1).unwrap();
+        mic.audio.muted = Some(false);
+        assert_eq!(
+            capture_device(&graph, &graph.nodes[&1], false).unwrap()["muted"],
+            false
+        );
     }
 
     #[test]

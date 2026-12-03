@@ -22,6 +22,7 @@ Item {
   readonly property var sources: nodeGroups.sources
   readonly property var liveSources: usableSources(service && service.ready ? service.inputLoopbacks : null)
   readonly property var routeSources: usableSources(service && service.ready ? service.recordingRouteLoopbacks : null)
+  readonly property var sinkAvailability: service && service.ready ? service.outputs.availability : null
   readonly property var playbackStreams: nodeGroups.playbackStreams
   readonly property var recordingStreams: nodeGroups.recordingStreams
   readonly property var outputGroups: rules && rules.outputGroups ? rules.outputGroups : []
@@ -250,7 +251,9 @@ Item {
   function targetIsLive(name) {
     var group = groupForSink(name)
     if (Model.isOutputGroupSink(name)) return !!group && outputGroupAvailable(group)
-    return liveTargetInfo(name).count === 1
+    var info = liveTargetInfo(name)
+    return info.count === 1 && (info.direction !== "playback"
+      || Model.mapValue(sinkAvailability, name, true) !== false)
   }
 
   function optionsFor(direction, storedTarget) {
@@ -292,8 +295,7 @@ Item {
   }
 
   function directionForTarget(name) {
-    var info = liveTargetInfo(name)
-    return info.count === 1 ? info.direction : ""
+    return targetIsLive(name) ? liveTargetInfo(name).direction : ""
   }
 
   function buildManagedDevices() {

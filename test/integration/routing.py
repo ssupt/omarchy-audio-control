@@ -185,7 +185,7 @@ with tempfile.TemporaryDirectory(prefix='audio-routing-') as temporary, ExitStac
         rejected('route.set', dict(identity=identity('test_follow'), target=old, mode='default'), {'conflict'})
         assert route('test_pinned', 'audio_test_other_output', 'default')['outcome'] == 'applied'
         assert select('audio_test_output')['outcome'] == 'applied'
-        assert linked('test_follow', 'audio_test_output') and linked('test_pinned', 'audio_test_output')
+        until(lambda: linked('test_follow', 'audio_test_output') and linked('test_pinned', 'audio_test_output'))
         assert route('test_follow', 'audio_test_other_output')['outcome'] == 'applied'
         assert route('test_follow', 'audio_test_output', 'default')['outcome'] == 'applied'
         assert linked('test_follow', 'test_meter')
@@ -331,6 +331,23 @@ with tempfile.TemporaryDirectory(prefix='audio-routing-') as temporary, ExitStac
         rules_lock.unlink()
         assert route('test_follow', 'audio_test_output', 'default')['outcome'] == 'applied'
         print('PASS: invalid stores block audio changes; failed saves report applied defaults/routes without overwriting settings', flush=True)
+
+        for app, invalid_rules in [('test_corrupt_rules', '{broken'),
+                                   ('test_future_rules', '{"version":2,"appRules":[]}')]:
+            client.request('rules.set_app', dict(app=app, direction='playback', target='audio_test_other_output'))
+            saved_rules = rules.read_bytes()
+            rules.write_text(invalid_rules)
+            stale = client.wait_state(lambda s: 'rules' in s['storeErrors'])
+            assert any(r['app'] == app for r in stale['stores']['rules']['appRules'])
+            player = start_stream(app)
+            until(lambda: linked(app, 'audio_test_output'))
+            time.sleep(1.2)
+            assert linked(app, 'audio_test_output'), 'Applied a rule from the unreadable store'
+            rules.write_bytes(saved_rules)
+            client.wait_state(lambda s: 'rules' not in s['storeErrors'])
+            until(lambda: linked(app, 'audio_test_other_output'))
+            stop(player)
+        print('PASS: unreadable rules pause automatic routes until the same document is restored', flush=True)
 
         run('pw-metadata', '-n', 'sm-settings', '0', 'linking.allow-moving-streams', 'false', 'Spa:String:JSON')
         client.wait_state(lambda s: s['metadata']['sm-settings']['0:linking.allow-moving-streams']['value'] == 'false')
@@ -505,6 +522,37 @@ with tempfile.TemporaryDirectory(prefix='audio-routing-') as temporary, ExitStac
         stop(headset)
         stop(desk_loopback)
         print('PASS: manual and saved recording routes can activate a standby headset microphone', flush=True)
+
+        output = 'audio_test_routed_output'
+        client.wait_state(lambda s: all(n['name'] != output for n in s['nodes']))
+        device = launch([str(headset_fixture), str(work/'output-control')])
+        client.wait_state(lambda s: s.get('catalogReady') and s['outputs']['availability'].get(output) is True)
+        hardware = identity(output)
+        assert select(output)['outcome'] == 'applied'
+        player_name = 'test_output_availability'
+        player = start_stream(player_name)
+        until(lambda: linked(player_name, output))
+        device.send_signal(signal.SIGWINCH)
+        client.wait_state(lambda s: s.get('catalogReady') and s['outputs']['availability'].get(output) is False)
+        assert identity(output) == hardware
+        assert linked(player_name, output)
+        assert client.request('node.level', dict(identity=hardware, muted=True))['outcome'] == 'applied'
+        assert node(output)['audio']['muted'] is True
+        assert client.request('node.level', dict(identity=hardware, muted=False))['outcome'] == 'applied'
+        assert select('audio_test_output', hardware)['outcome'] == 'applied'
+        until(lambda: linked(player_name, 'audio_test_output'))
+        rejected('default.set', dict(identity=hardware), {'invalid_target'})
+        rejected('route.set', dict(identity=identity(player_name), target=hardware, mode='override'), {'invalid_target'})
+        client.request('rules.set_app', dict(app=player_name, direction='playback', target=output))
+        time.sleep(1.2)
+        assert linked(player_name, 'audio_test_output'), 'Applied a rule to the disconnected output'
+        device.send_signal(signal.SIGWINCH)
+        client.wait_state(lambda s: s.get('catalogReady') and s['outputs']['availability'].get(output) is True)
+        assert identity(output) == hardware
+        until(lambda: linked(player_name, output))
+        stop(player)
+        stop(device)
+        print('PASS: unavailable outputs keep current mute and fallback controls, and saved routes resume when ports return', flush=True)
 
         # The real policy checks above cover user behavior. A second private
         # graph owns its metadata in PipeWire and keeps fixed links, allowing

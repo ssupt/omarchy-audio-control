@@ -1,7 +1,8 @@
 //! Finite microphone probes. The clip stays in memory and disappears when the
 //! owner closes, the service exits, or the graph/source identity changes.
-use crate::native::{self, Handle, Identity};
+use crate::native::{self, Graph, Handle, Identity, Node};
 use crate::protocol::{Failure, Result};
+use crate::routing::{self, Direction};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -15,6 +16,19 @@ pub enum Control {
     Continue,
     Stop,
     Discard,
+}
+
+fn verified_source<'a>(graph: &'a Graph, identity: &Identity) -> Result<&'a Node> {
+    let source = native::validate_identity(graph, identity)?;
+    if source.audio.muted != Some(false)
+        || !routing::endpoint_available(graph, source, Direction::Recording)
+    {
+        return Err(Failure::new(
+            "invalid_target",
+            "Select an unmuted microphone",
+        ));
+    }
+    Ok(source)
 }
 
 pub async fn run(
@@ -32,9 +46,19 @@ pub async fn run(
         });
     }
     let mut command = Command::new(if record { "pw-record" } else { "pw-play" });
-    command.args(["--raw", "--rate=48000", "--channels=1", "--format=s16",
-        "--properties=application.id=ssupt.audio-control node.name=omarchy_audio_test media.name=Microphone-test"])
-        .stderr(Stdio::null()).kill_on_drop(true).process_group(0);
+    let mut properties = String::from(
+        "--properties=application.id=ssupt.audio-control \
+        node.name=omarchy_audio_test media.name=Microphone-test",
+    );
+    if record {
+        properties.push_str(" node.dont-fallback=true node.dont-move=true");
+    }
+    command
+        .args(["--raw", "--rate=48000", "--channels=1", "--format=s16"])
+        .arg(properties)
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .process_group(0);
     let parent = std::process::id() as i32;
     // SAFETY: these Linux calls allocate no memory. A daemon crash must stop
     // recording/playback too, including the race before the child sets prctl.
@@ -59,39 +83,18 @@ pub async fn run(
             "Microphone or audio graph changed",
         ));
     }
+    let source = identity
+        .as_ref()
+        .map(|identity| verified_source(&initial_graph, identity))
+        .transpose()?;
     if record {
-        let identity = identity
-            .as_ref()
+        let source = source
             .ok_or_else(|| Failure::new("invalid_params", "Microphone identity is required"))?;
-        let source = native::validate_identity(&initial_graph, identity)?;
-        if crate::routing::class(source) != "Audio/Source"
-            || !native::catalog::input_available(&initial_graph, source)
-            || source.name.ends_with(".monitor")
-            || source
-                .properties
-                .get("device.class")
-                .is_some_and(|v| v.eq_ignore_ascii_case("monitor"))
-            || source.audio.muted != Some(false)
-        {
-            return Err(Failure::new(
-                "invalid_target",
-                "Select an unmuted microphone",
-            ));
-        }
         command
             .arg(format!("--target={}", source.serial))
             .arg("--sample-count=240000");
         command.stdin(Stdio::null()).stdout(Stdio::piped());
     } else {
-        if let Some(identity) = &identity {
-            let source = native::validate_identity(&initial_graph, identity)?;
-            if source.audio.muted != Some(false) {
-                return Err(Failure::new(
-                    "invalid_target",
-                    "Select an unmuted microphone",
-                ));
-            }
-        }
         if clip.len() < 2 || clip.len() > CLIP_BYTES || clip.len() % 2 != 0 {
             return Err(Failure::new(
                 "no_clip",
@@ -119,20 +122,11 @@ pub async fn run(
         }
         Ok::<_, std::io::Error>(())
     };
-    let graph_broken = |live: &native::Graph| -> bool {
-        if !live.ready {
-            return true;
-        }
-        if let Some(identity) = &identity {
-            if native::validate_identity(live, identity).is_err()
-                || live.nodes.get(&identity.id).is_some_and(|n| {
-                    n.audio.muted != Some(false) || !native::catalog::input_available(live, n)
-                })
-            {
-                return true;
-            }
-        }
-        false
+    let graph_broken = |live: &Graph| -> bool {
+        !live.ready
+            || identity
+                .as_ref()
+                .is_some_and(|identity| verified_source(live, identity).is_err())
     };
     let disconnected = async {
         let current = graph.borrow_and_update().clone();
