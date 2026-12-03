@@ -445,6 +445,25 @@ with tempfile.TemporaryDirectory(prefix='audio-routing-') as temporary, ExitStac
 
         # A standby Bluetooth mic has no live controls, but an intentional
         # recording link is what lets WirePlumber activate the headset profile.
+        autoswitch = 'bluetooth.autoswitch-to-headset-profile'
+        def set_autoswitch(enabled):
+            run('pw-metadata', '-n', 'sm-settings', '0', autoswitch, json.dumps(enabled), 'Spa:String:JSON')
+            client.wait_state(lambda s: s.get('policies', {}).get(autoswitch) is enabled)
+
+        # Set the initial policy before the device registers and schedules its
+        # first profile evaluation.
+        set_autoswitch(False)
+        # These silent loopbacks keep routing independent of the tone generators
+        # used by the preceding mute checks.
+        def silent_source(name, properties=''):
+            process = launch(['pw-loopback', '--capture-props=node.autoconnect=false',
+                              f'--playback-props=node.name={name} media.class=Audio/Source {properties}'])
+            client.wait_state(lambda s: any(n['name'] == name and n['state'] for n in s['nodes']))
+            return process
+
+        desk = 'audio_test_desk_loopback'
+        desk_loopback = silent_source(desk)
+        assert select(desk)['outcome'] == 'applied'
         headset_fixture = work/'headset-device'
         flags = shlex.split(run('pkg-config', '--cflags', '--libs', 'libpipewire-0.3'))
         run('cc', str(ROOT/'test/fixtures/routed-device.c'), '-o', str(headset_fixture), *flags)
@@ -452,18 +471,9 @@ with tempfile.TemporaryDirectory(prefix='audio-routing-') as temporary, ExitStac
         state = client.wait_state(lambda s: s.get('catalogReady') and any(c['bluetooth'] for c in s['profiles']))
         card = next(c['identity']['id'] for c in state['profiles'] if c['bluetooth'])
         mic = 'audio_test_headset_loopback'
-        loopback = launch(['pw-loopback', '--capture-props=target.object=audio_test_other_input',
-                           f'--playback-props=node.name={mic} media.class=Audio/Source '
-                           f'bluez5.loopback=true device.id={card}'])
-        client.wait_state(lambda s: any(n['name'] == mic and n['state'] for n in s['nodes']))
-        autoswitch = 'bluetooth.autoswitch-to-headset-profile'
-        def set_autoswitch(enabled):
-            run('pw-metadata', '-n', 'sm-settings', '0', autoswitch, json.dumps(enabled), 'Spa:String:JSON')
-            client.wait_state(lambda s: s.get('policies', {}).get(autoswitch) is enabled)
-
-        set_autoswitch(False)
+        loopback = silent_source(mic, f'bluez5.loopback=true device.id={card}')
         listener = start_stream('test_headset_call', True)
-        until(lambda: linked('test_headset_call', default('recording')))
+        until(lambda: linked('test_headset_call', desk))
         standby = identity(mic)
         rejected('route.set', dict(identity=identity('test_headset_call'), target=standby, mode='override'),
                  {'invalid_target', 'unavailable'})
@@ -484,7 +494,7 @@ with tempfile.TemporaryDirectory(prefix='audio-routing-') as temporary, ExitStac
         client.wait_state(lambda s: str(standby['id']) in s['recordingRouteLoopbacks']
                           and str(standby['id']) not in s['inputLoopbacks'])
         manual = start_stream('test_manual_headset', True)
-        until(lambda: linked('test_manual_headset', default('recording')))
+        until(lambda: linked('test_manual_headset', desk))
         pending = client.send('route.set', dict(identity=identity('test_manual_headset'),
                                                  target=standby, mode='override'))
         until(lambda: linked('test_manual_headset', mic))
@@ -493,6 +503,7 @@ with tempfile.TemporaryDirectory(prefix='audio-routing-') as temporary, ExitStac
         stop(manual)
         stop(loopback)
         stop(headset)
+        stop(desk_loopback)
         print('PASS: manual and saved recording routes can activate a standby headset microphone', flush=True)
 
         # The real policy checks above cover user behavior. A second private
