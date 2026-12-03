@@ -5,6 +5,8 @@ import json
 import fcntl
 import os
 from pathlib import Path
+import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -150,6 +152,11 @@ with tempfile.TemporaryDirectory(prefix='audio-routing-') as temporary, ExitStac
                         '--properties=node.name=test_meter media.category=Monitor stream.monitor=true',
                         '/dev/null'])
         until(lambda: linked('test_follow', 'test_meter'))
+        for muted in (True, False):
+            assert client.request('audio.mute_all', dict(generation=client.state['generation'],
+                                                         muted=muted))['outcome'] == 'applied'
+            assert node('audio_test_output')['audio']['muted'] is muted
+            assert node('test_follow')['audio']['muted'] is False, 'Peak meter caused a per-app mute'
         old = identity('audio_test_output')
         assert select('audio_test_other_output', old)['outcome'] == 'applied'
         assert default('playback') == 'audio_test_other_output'
@@ -435,6 +442,58 @@ with tempfile.TemporaryDirectory(prefix='audio-routing-') as temporary, ExitStac
         stop(tone_capture)
         client.wait_state(lambda s: all(n['name'] != 'test_pinned_tone' for n in s['nodes']))
         print('PASS: master mute silences pinned non-default microphones, preserves individual app mutes, and drives confirmed indicators', flush=True)
+
+        # A standby Bluetooth mic has no live controls, but an intentional
+        # recording link is what lets WirePlumber activate the headset profile.
+        headset_fixture = work/'headset-device'
+        flags = shlex.split(run('pkg-config', '--cflags', '--libs', 'libpipewire-0.3'))
+        run('cc', str(ROOT/'test/fixtures/routed-device.c'), '-o', str(headset_fixture), *flags)
+        headset = launch([str(headset_fixture), str(work/'headset-control'), '--profiles', '--loopback'])
+        state = client.wait_state(lambda s: s.get('catalogReady') and any(c['bluetooth'] for c in s['profiles']))
+        card = next(c['identity']['id'] for c in state['profiles'] if c['bluetooth'])
+        mic = 'audio_test_headset_loopback'
+        loopback = launch(['pw-loopback', '--capture-props=target.object=audio_test_other_input',
+                           f'--playback-props=node.name={mic} media.class=Audio/Source '
+                           f'bluez5.loopback=true device.id={card}'])
+        client.wait_state(lambda s: any(n['name'] == mic and n['state'] for n in s['nodes']))
+        autoswitch = 'bluetooth.autoswitch-to-headset-profile'
+        def set_autoswitch(enabled):
+            run('pw-metadata', '-n', 'sm-settings', '0', autoswitch, json.dumps(enabled), 'Spa:String:JSON')
+            client.wait_state(lambda s: s.get('policies', {}).get(autoswitch) is enabled)
+
+        set_autoswitch(False)
+        listener = start_stream('test_headset_call', True)
+        until(lambda: linked('test_headset_call', default('recording')))
+        standby = identity(mic)
+        rejected('route.set', dict(identity=identity('test_headset_call'), target=standby, mode='override'),
+                 {'invalid_target', 'unavailable'})
+        rejected('node.level', dict(identity=standby, volume=.2), {'unavailable'})
+        rejected('default.set', dict(identity=standby), {'invalid_target', 'unavailable'})
+        client.request('rules.set_app', dict(app='test_headset_call', direction='recording', target=mic))
+        set_autoswitch(True)
+        until(lambda: linked('test_headset_call', mic))
+        assert str(standby['id']) not in client.state['inputLoopbacks']
+        # Report the capture profile on the existing loopback after the link arrives.
+        headset.send_signal(signal.SIGUSR2)
+        serial = identity('test_headset_call')['serial']
+        client.wait_state(lambda s: not s['busy'] and s['routes']['recording'].get(serial)
+                          == {'target': standby['serial'], 'mode': 'override'})
+        stop(listener)
+        client.wait_state(lambda s: all(n['name'] != 'test_headset_call' for n in s['nodes']))
+        headset.send_signal(signal.SIGUSR2)
+        client.wait_state(lambda s: str(standby['id']) in s['recordingRouteLoopbacks']
+                          and str(standby['id']) not in s['inputLoopbacks'])
+        manual = start_stream('test_manual_headset', True)
+        until(lambda: linked('test_manual_headset', default('recording')))
+        pending = client.send('route.set', dict(identity=identity('test_manual_headset'),
+                                                 target=standby, mode='override'))
+        until(lambda: linked('test_manual_headset', mic))
+        headset.send_signal(signal.SIGUSR2)
+        assert client.response(pending)['result']['outcome'] == 'applied'
+        stop(manual)
+        stop(loopback)
+        stop(headset)
+        print('PASS: manual and saved recording routes can activate a standby headset microphone', flush=True)
 
         # The real policy checks above cover user behavior. A second private
         # graph owns its metadata in PipeWire and keeps fixed links, allowing

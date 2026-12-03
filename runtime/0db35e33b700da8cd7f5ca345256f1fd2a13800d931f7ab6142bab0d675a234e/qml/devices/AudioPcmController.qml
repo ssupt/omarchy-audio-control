@@ -8,6 +8,8 @@ Item {
   property bool active: false
   readonly property bool available: !!service && service.ready
     && (service.capabilities || []).indexOf("pcm.probe") !== -1
+  readonly property bool servicePcmBusy: !!service && !!service.state
+    && service.state.operation === "pcm.set"
   readonly property var liveDevices: available ? service.pcmDevices || [] : []
   readonly property var devices: {
     var result = liveDevices.slice()
@@ -16,9 +18,15 @@ Item {
       if (Model.hasOwn(saved, name) && names.indexOf(name) < 0)
         result.push({name: name, label: name, identity: null})
     }
+    for (var i = 0; i < pendingResets.length; i++) {
+      var pendingName = pendingResets[i]
+      if (names.indexOf(pendingName) < 0)
+        result.push({name: pendingName, label: pendingName, identity: null})
+    }
     return result
   }
   property var saved: ({})
+  property var pendingResets: []
   property var probed: ({})
   property bool loading: false
   property bool busy: false
@@ -26,10 +34,12 @@ Item {
   property bool statusIsError: false
 
   onActiveChanged: if (active) read()
+  onServicePcmBusyChanged: if (!servicePcmBusy) read()
   onAvailableChanged: {
     if (available) read()
     else {
       saved = ({})
+      pendingResets = []
       probed = ({})
       loading = false
       busy = false
@@ -59,6 +69,9 @@ Item {
   function modeFor(device) {
     return Model.mapValue(saved, device.name, null)
   }
+  function resetPending(device) {
+    return pendingResets.indexOf(device.name) !== -1
+  }
   function options(device) {
     var selected = modeFor(device)
     var values = [{value: "auto", label: "Auto"}]
@@ -72,17 +85,18 @@ Item {
     return values
   }
   function read() {
-    if (!active || !available || loading) return
+    if (!active || !available || loading || servicePcmBusy) return
     loading = true
-    service.request("pcm.read", {}, function(result, failure) {
+    service.request("pcm.read", {includePending: true}, function(result, failure) {
       root.loading = false
       if (failure) {
         root.status = failure.message
         root.statusIsError = true
       } else {
-        root.saved = result
+        root.saved = result.overrides || result
+        root.pendingResets = result.pendingResets || []
       }
-    })
+    }, {mutating: false})
   }
   function choose(device, key) {
     if (!available || busy || loading || service.transactionBusy) return
@@ -101,13 +115,12 @@ Item {
           root.status = modes.length > 0 ? "Choose a supported PCM format"
             : "No supported PCM formats were found"
         }
-      })
+      }, {mutating: false})
       return
     }
-    var savedMode = modeFor(device)
     var mode = null
     if (key === "auto") {
-      if (!savedMode) return
+      if (!modeFor(device) && !resetPending(device)) return
     } else {
       var choices = Model.mapValue(probed, deviceKey(device), [])
       mode = choices.find(function(choice) { return root.modeKey(choice) === key })
@@ -119,7 +132,8 @@ Item {
       function(result, failure) {
         root.busy = false
         root.statusIsError = !!failure || result.outcome !== "applied"
-        root.status = failure ? failure.message : result.message || "PCM setting applied"
+        root.status = failure ? failure.message : result.message
+          || (mode === null ? "PCM reset to Auto" : "PCM setting applied")
         root.read()
       }, {timeout: 30000})
   }

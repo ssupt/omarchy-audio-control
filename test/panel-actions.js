@@ -266,6 +266,22 @@ for (const action of ['toggleOutputMute', 'toggleInputMute', 'adjustVolume']) {
   p.setOutputVolume(1.0) // release
   assert.equal(sent.filter(r => r.method === 'node.level').length, 1,
     'In-flight slider moves must coalesce instead of flooding the protocol queue')
+  // Opening Devices or checking its supported formats while a slider write is
+  // in flight must preserve the queued release position.
+  const pcm = { Model, service: serviceContext, active: true, available: true,
+    busy: false, loading: false, servicePcmBusy: false, saved: {}, probed: {}, pendingResets: [] }
+  pcm.root = pcm
+  vm.createContext(pcm)
+  const pcmSource = fs.readFileSync(require.resolve('../qml/devices/AudioPcmController.qml'), 'utf8')
+  for (const match of pcmSource.matchAll(/^  function \w+\([^\n]*\) \{[\s\S]*?^  \}/gm))
+    vm.runInContext(match[0], pcm)
+  pcm.read()
+  assert.equal(sent.at(-1).method, 'pcm.read')
+  const pcmDevice = { name: 'alsa_output.test', identity: { generation: 'g1', id: 1, serial: '1' } }
+  reply(sent.at(-1), { overrides: {}, pendingResets: [pcmDevice.name] })
+  pcm.choose(pcmDevice, 'probe')
+  assert.equal(sent.at(-1).method, 'pcm.probe')
+  reply(sent.at(-1), [])
   while (sent.some(r => r.method === 'node.level' && !r._done)) {
     const next = sent.find(r => r.method === 'node.level' && !r._done)
     next._done = true
@@ -273,6 +289,16 @@ for (const action of ['toggleOutputMute', 'toggleInputMute', 'adjustVolume']) {
   }
   assert.equal(acknowledged.at(-1), 1.0, 'Final acknowledged level must match released 100% position')
   assert.equal(serviceContext.error, '')
+
+  // Auto remains actionable after a previous reset removed the override but failed to restart.
+  assert.equal(pcm.resetPending(pcmDevice), true)
+  pcm.choose(pcmDevice, 'auto')
+  assert.equal(sent.at(-1).method, 'pcm.set')
+  assert.equal(sent.at(-1).params.mode, null)
+  reply(sent.at(-1), { outcome: 'applied' })
+  assert.equal(sent.at(-1).method, 'pcm.read')
+  reply(sent.at(-1), { overrides: {}, pendingResets: [] })
+  assert.equal(pcm.resetPending(pcmDevice), false)
 
   // Now saturate all 32 pending slots with other requests before dragging down to 25%.
   const fillers = []

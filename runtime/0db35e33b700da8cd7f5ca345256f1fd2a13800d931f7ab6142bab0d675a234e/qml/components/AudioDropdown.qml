@@ -59,8 +59,9 @@ Item {
   }
   function currentLabel() {
     if (multiple) {
-      if (values.length > 1) return Commons.I18n.tn("multiSelect.selectedCount", values.length)
-        .arg(Commons.I18n.formatNumber(values.length))
+      if (values.length > 1) return Commons.I18n
+        ? Commons.I18n.tn("multiSelect.selectedCount", values.length).arg(Commons.I18n.formatNumber(values.length))
+        : qsTr("%n selected", "", values.length)
       if (values.length === 0) return ""
     }
     var key = multiple ? values[0] : value
@@ -275,7 +276,7 @@ Item {
             visible: root.searchable
             width: parent.width
             height: root.searchable ? menu.searchHeight - Style.space(4) : 0
-            placeholderText: Commons.I18n.t("common.search")
+            placeholderText: Commons.I18n ? Commons.I18n.t("common.search") : qsTr("Search")
             Accessible.name: placeholderText
             color: root.foreground
             placeholderTextColor: Qt.darker(root.foreground, 1.45)
@@ -322,7 +323,8 @@ Item {
             textFormat: Text.PlainText
             visible: list.count === 0
             anchors.centerIn: list
-            text: search.text === "" ? root.emptyText : Commons.I18n.t("common.noMatches")
+            text: search.text === "" ? root.emptyText
+              : Commons.I18n ? Commons.I18n.t("common.noMatches") : qsTr("No matches")
             color: Qt.darker(root.foreground, 1.35)
             font.family: root.fontFamily
             font.pixelSize: Style.font.body

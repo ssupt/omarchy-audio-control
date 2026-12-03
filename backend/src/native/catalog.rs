@@ -261,39 +261,64 @@ pub(crate) fn bluetooth_input_loopback(node: &Node) -> bool {
         .is_some_and(|value| matches!(value.as_str(), "true" | "1"))
 }
 
-pub(crate) fn input_available(graph: &Graph, node: &Node) -> bool {
-    if !bluetooth_input_loopback(node) {
-        return true;
-    }
-    let Some(device) = node
+fn bluetooth_loopback_card<'a>(graph: &'a Graph, node: &Node) -> Option<Card<'a>> {
+    let device = node
         .properties
         .get("device.id")
         .and_then(|id| id.parse::<u32>().ok())
         .and_then(|id| graph.devices.get(&id))
-        .filter(|device| device.catalog_ready)
-    else {
-        return false;
-    };
-    // WirePlumber can keep the source registered while A2DP is active so that
-    // applications can trigger a switch to a capture-capable profile.
-    card(graph, device)
-        .filter(|card| card.bluetooth)
-        .and_then(|card| card.active)
-        .is_some_and(|profile| profile.sources > 0)
+        .filter(|device| device.catalog_ready)?;
+    card(graph, device).filter(|card| card.bluetooth)
 }
 
-pub(crate) fn input_loopbacks(graph: &Graph) -> Json {
+pub(crate) fn input_available(graph: &Graph, node: &Node) -> bool {
+    // WirePlumber can keep the source registered while A2DP is active so that
+    // applications can trigger a switch to a capture-capable profile.
+    !bluetooth_input_loopback(node)
+        || bluetooth_loopback_card(graph, node)
+            .and_then(|card| card.active)
+            .is_some_and(|profile| profile.sources > 0)
+}
+
+pub(crate) fn input_route_available(graph: &Graph, node: &Node) -> bool {
+    if !bluetooth_input_loopback(node) {
+        return true;
+    }
+    let Some(card) = bluetooth_loopback_card(graph, node) else {
+        return false;
+    };
+    let Some(active) = card.active else {
+        return false;
+    };
+    active.sources > 0
+        || (active.sinks > 0
+            && super::metadata::value(
+                graph,
+                "sm-settings",
+                "bluetooth.autoswitch-to-headset-profile",
+            )
+            .is_some_and(|setting| setting.value.trim() == "true")
+            && card.choices.iter().any(|profile| profile.sources > 0))
+}
+
+fn input_loopbacks_matching(graph: &Graph, available: fn(&Graph, &Node) -> bool) -> Json {
     let confirmed: BTreeMap<_, _> = graph
         .nodes
         .values()
         .filter(|node| {
-            !node.serial.is_empty()
-                && bluetooth_input_loopback(node)
-                && input_available(graph, node)
+            !node.serial.is_empty() && bluetooth_input_loopback(node) && available(graph, node)
         })
         .map(|node| (node.id, &node.serial))
         .collect();
     json!(confirmed)
+}
+
+pub(crate) fn input_loopbacks(graph: &Graph) -> Json {
+    input_loopbacks_matching(graph, input_available)
+}
+
+pub(crate) fn recording_route_loopbacks(graph: &Graph) -> Json {
+    input_loopbacks_matching(graph, input_route_available)
 }
 
 // No ports, or an unknown availability, stays selectable as in PipeWire Pulse.
@@ -721,9 +746,19 @@ mod tests {
     }
 
     #[test]
-    fn bluetooth_loopback_is_available_only_in_a_capture_profile() {
+    fn bluetooth_loopback_can_trigger_capture_for_explicit_routes() {
+        use crate::automation;
+        use crate::routing::{self, Direction, Mode};
+
         let mut catalog = Catalog::default();
-        let playback = profile(131074, "a2dp-sink-sbc_xq");
+        let mut playback = profile(131074, "a2dp-sink-sbc_xq");
+        playback.properties.push(Property::new(
+            spa::sys::SPA_PARAM_PROFILE_classes,
+            Value::Struct(vec![Value::Struct(vec![
+                Value::String("Audio/Sink".into()),
+                Value::Int(1),
+            ])]),
+        ));
         let mut headset = profile(3, "headset-head-unit");
         headset.properties.push(Property::new(
             spa::sys::SPA_PARAM_PROFILE_classes,
@@ -755,6 +790,20 @@ mod tests {
         };
         source.audio.muted = Some(false);
         live_graph.nodes.insert(source.id, source.clone());
+        live_graph.nodes.insert(
+            9,
+            Node {
+                id: 9,
+                serial: "101".into(),
+                name: "recorder".into(),
+                state: "Running".into(),
+                properties: [("media.class".into(), "Stream/Input/Audio".into())].into(),
+                ..Node::default()
+            },
+        );
+        let rules = json!({
+            "appRules": [{"app": "recorder", "direction": "recording", "target": source.name}]
+        });
         let key = "default.audio.source";
         live_graph
             .metadata
@@ -776,8 +825,11 @@ mod tests {
             active.id = spa::sys::SPA_PARAM_Profile;
             catalog.read(spa::sys::SPA_PARAM_Profile, 0, &active);
             assert_eq!(input_available(&live_graph, &source), available);
+            assert_eq!(input_route_available(&live_graph, &source), available);
             assert_eq!(
-                crate::outputs::master_snapshot(&live_graph)["hasInput"],
+                crate::outputs::master_targets(&live_graph)
+                    .inputs
+                    .contains_key(&source.id),
                 available
             );
             assert_eq!(
@@ -788,6 +840,44 @@ mod tests {
                     json!({})
                 }
             );
+
+            let key = "bluetooth.autoswitch-to-headset-profile";
+            let before = automation::signature(&live_graph, &rules);
+            assert_eq!(
+                automation::routes(&live_graph, &rules).is_empty(),
+                !available
+            );
+            let settings = live_graph.metadata.entry("sm-settings".into()).or_default();
+            settings.insert(
+                format!("0:{key}"),
+                super::super::MetadataValue {
+                    key: key.into(),
+                    value: "true".into(),
+                    ..Default::default()
+                },
+            );
+            let identity = routing::identity(&live_graph, &source);
+            assert!(
+                routing::route_endpoint(
+                    &live_graph,
+                    &identity,
+                    Direction::Recording,
+                    Mode::Override
+                )
+                .is_ok()
+            );
+            assert_eq!(
+                routing::endpoint(&live_graph, &identity, Direction::Recording).is_ok(),
+                available
+            );
+            assert_eq!(recording_route_loopbacks(&live_graph), json!({"8": "100"}));
+            let planned = automation::routes(&live_graph, &rules);
+            assert_eq!(planned.len(), 1);
+            assert_eq!(planned[0].set.target.id, source.id);
+            if !available {
+                assert_ne!(before, automation::signature(&live_graph, &rules));
+            }
+            live_graph.metadata.remove("sm-settings");
         }
         live_graph.devices.get_mut(&42).unwrap().catalog_ready = false;
         assert!(!input_available(&live_graph, &source));

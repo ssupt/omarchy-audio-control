@@ -77,7 +77,7 @@ fn internal(node: &Node) -> bool {
             .get("application.id")
             .is_some_and(|v| v == "ssupt.audio-control")
 }
-fn monitor(node: &Node) -> bool {
+pub(crate) fn monitor(node: &Node) -> bool {
     class(node) == "Stream/Input/Audio"
         && (node
             .properties
@@ -128,20 +128,53 @@ pub fn endpoint_available(graph: &Graph, node: &Node, direction: Direction) -> b
     endpoint_direction(node) == Some(direction)
         && crate::native::catalog::input_available(graph, node)
 }
+pub fn route_available(graph: &Graph, node: &Node, direction: Direction, mode: Mode) -> bool {
+    if mode == Mode::Override && direction == Direction::Recording {
+        endpoint_direction(node) == Some(direction)
+            && crate::native::catalog::input_route_available(graph, node)
+    } else {
+        endpoint_available(graph, node, direction)
+    }
+}
+
 pub fn endpoint<'a>(graph: &'a Graph, target: &Identity, direction: Direction) -> Result<&'a Node> {
+    route_endpoint(graph, target, direction, Mode::Default)
+}
+
+pub fn route_endpoint<'a>(
+    graph: &'a Graph,
+    target: &Identity,
+    direction: Direction,
+    mode: Mode,
+) -> Result<&'a Node> {
+    let node = checked_endpoint(graph, target, direction)?;
+    if !route_available(graph, node, direction, mode) {
+        return Err(invalid_endpoint());
+    }
+    Ok(node)
+}
+
+fn checked_endpoint<'a>(
+    graph: &'a Graph,
+    target: &Identity,
+    direction: Direction,
+) -> Result<&'a Node> {
     let node = native::validate_identity(graph, target)?;
-    if !endpoint_available(graph, node, direction)
+    if endpoint_direction(node) != Some(direction)
         || node.serial.parse::<u64>().is_err()
         || node.name.is_empty()
         || crate::storage::identifier(&json!(node.name), 160) != node.name
         || graph.nodes.values().filter(|n| n.name == node.name).count() != 1
     {
-        return Err(Failure::new(
-            "invalid_target",
-            "Audio endpoint is unavailable or ambiguous",
-        ));
+        return Err(invalid_endpoint());
     }
     Ok(node)
+}
+fn invalid_endpoint() -> Failure {
+    Failure::new(
+        "invalid_target",
+        "Audio endpoint is unavailable or ambiguous",
+    )
 }
 pub fn default_name(graph: &Graph, direction: Direction) -> Option<String> {
     let raw = metadata::value(graph, "default", direction.default_key())?;
@@ -321,8 +354,16 @@ pub fn route_changes(
     .collect()
 }
 pub async fn wait(native: &Handle, check: impl Fn(&Graph) -> Result<bool>) -> Result<()> {
+    wait_for(native, Duration::from_secs(3), check).await
+}
+
+async fn wait_for(
+    native: &Handle,
+    duration: Duration,
+    check: impl Fn(&Graph) -> Result<bool>,
+) -> Result<()> {
     let mut state = native.subscribe();
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(duration, async {
         loop {
             if check(&state.borrow_and_update())? {
                 return Ok(());
@@ -344,7 +385,12 @@ fn located(
 ) -> Result<bool> {
     let node = native::validate_identity(graph, stream)?;
     if let Some(expected) = expected {
-        endpoint(graph, expected, direction)?;
+        let endpoint = checked_endpoint(graph, expected, direction)?;
+        // A link to the Bluetooth loopback requests a profile switch. Capture
+        // is ready only when WirePlumber has enabled an input-capable profile.
+        if !endpoint_available(graph, endpoint, direction) {
+            return Ok(false);
+        }
     }
     let actual = target(graph, node, direction)?;
     Ok(match (actual, expected) {
@@ -358,7 +404,12 @@ pub async fn set(native: &Handle, params: &Set) -> Result<()> {
     let stream = native::validate_identity(&graph, &params.identity)?;
     let direction = stream_direction(stream)
         .ok_or_else(|| Failure::new("invalid_target", "Node is not an application audio stream"))?;
-    let endpoint = endpoint(&graph, &params.target, direction)?;
+    let endpoint = route_endpoint(&graph, &params.target, direction, params.mode)?;
+    let wait_time = if endpoint_available(&graph, endpoint, direction) {
+        Duration::from_secs(3)
+    } else {
+        Duration::from_secs(8)
+    };
     movable(&graph, stream)?;
     let previous = target(&graph, stream, direction)?.map(|n| identity(&graph, n));
     let mut changes = route_changes(&graph, stream, endpoint, params.mode)?;
@@ -381,7 +432,7 @@ pub async fn set(native: &Handle, params: &Set) -> Result<()> {
     };
     let result = async {
         native.metadata(batch.clone()).await?;
-        wait(native, |graph| {
+        wait_for(native, wait_time, |graph| {
             if !batch.confirmed(graph) {
                 return Err(Failure::unknown(
                     "Application target changed during routing",

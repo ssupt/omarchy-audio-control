@@ -2477,11 +2477,13 @@ Item {
                       required property var modelData
                       required property int index
                       readonly property var mode: pcm.modeFor(modelData)
+                      readonly property bool resetPending: pcm.resetPending(modelData)
                       width: parent.width
                       port: ({label: modelData.label, activePort: pcm.modeKey(mode), ports: pcm.options(modelData)})
-                      detail: !modelData.identity ? "Disconnected"
+                      detail: resetPending ? "Auto reset pending" : !modelData.identity ? "Disconnected"
                         : (modelData.direction === "input" ? "Input PCM format" : "Output PCM format")
-                      canReset: mode !== null
+                      canReset: mode !== null || resetPending
+                      resetLabel: resetPending ? "Retry" : "Reset"
                       rowIndex: root.pcmStartIndex + index
                       menuEnabled: !root.audioMutationBusy && !pcm.loading
                       foreground: root.foreground

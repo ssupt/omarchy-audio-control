@@ -147,7 +147,9 @@ Panel {
   readonly property var routingSinks: candidateSinks.filter(function(node) {
     return root.outputSinkRouteAvailable(node)
   })
-  readonly property var routingSources: rulesStore.liveSources
+  readonly property var routingSources: rulesStore.routeSources.filter(function(node) {
+    return !root.deviceHidden(Model.nodeName(node))
+  }).sort(Model.deviceSortComparator(audioRules.devices.favorites))
   readonly property string preferredOutputName: Model.preferredAudioNodeName(
     audioPreferences, "output", sink, audioSinks)
   readonly property string preferredInputName: Model.preferredAudioNodeName(
@@ -369,7 +371,7 @@ Panel {
   readonly property var streamOutputOptions: Model.streamOutputOptions(
     streamRouteSinks, sink, routeNodeLabel)
   readonly property var recordingInputOptions: Model.recordingInputOptions(
-    displayAudioSources, source, nodeLabel)
+    routingSources, source, nodeLabel)
 
   // A DSP sink -- a speaker tuning, or EasyEffects -- can be the selected output
   // without being where loudness lives: changing its volume alters the level going

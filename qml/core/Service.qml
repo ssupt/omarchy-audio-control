@@ -30,6 +30,7 @@ Item {
   property var ports: []
   property var outputs: ({})
   property var inputLoopbacks: ({})
+  property var recordingRouteLoopbacks: ({})
   property var pcmDevices: []
   property var routes: ({ playback: {}, recording: {}, error: "" })
   readonly property bool busy: state.busy === true
@@ -282,6 +283,8 @@ Item {
         if (JSON.stringify(root.outputs) !== JSON.stringify(value.outputs || {})) root.outputs = value.outputs || {}
         if (JSON.stringify(root.inputLoopbacks) !== JSON.stringify(value.inputLoopbacks || {}))
           root.inputLoopbacks = value.inputLoopbacks || {}
+        if (JSON.stringify(root.recordingRouteLoopbacks) !== JSON.stringify(value.recordingRouteLoopbacks || {}))
+          root.recordingRouteLoopbacks = value.recordingRouteLoopbacks || {}
         if (JSON.stringify(root.pcmDevices) !== JSON.stringify(value.pcmDevices || []))
           root.pcmDevices = value.pcmDevices || []
         root.state = value

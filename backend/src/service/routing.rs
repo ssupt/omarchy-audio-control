@@ -107,7 +107,7 @@ impl Service {
         let app = crate::automation::app(stream);
         let direction = routing::stream_direction(stream)
             .ok_or_else(|| Failure::new("invalid_target", "Node is not an application stream"))?;
-        let target = routing::endpoint(&graph, &params.target, direction)?
+        let target = routing::route_endpoint(&graph, &params.target, direction, params.mode)?
             .name
             .clone();
         let storage = self.storage.clone().ok_or_else(|| {

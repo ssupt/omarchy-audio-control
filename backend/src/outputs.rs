@@ -87,11 +87,11 @@ impl<'a> View<'a> {
             .map(|n| (n.name.as_str(), n))
             .collect();
         let mut forward = BTreeMap::<u32, BTreeSet<u32>>::new();
-        for link in graph
-            .links
-            .values()
-            .filter(|l| matches!(l.state.as_str(), "Active" | "Paused"))
-        {
+        // Level meters tap playback alongside its destinations.
+        for link in graph.links.values().filter(|l| {
+            matches!(l.state.as_str(), "Active" | "Paused")
+                && !graph.nodes.get(&l.input_node).is_some_and(routing::monitor)
+        }) {
             forward
                 .entry(link.output_node)
                 .or_default()
@@ -672,6 +672,32 @@ mod tests {
 
         g.nodes.get_mut(&2).unwrap().audio.muted = None;
         assert!(master_targets(&g).unsupported(true));
+        assert_eq!(master_snapshot(&g)["anyAudible"], true);
+    }
+
+    #[test]
+    fn master_mute_ignores_peak_taps_on_muted_playback_paths() {
+        let mut g = graph();
+        select(&mut g, "alsa_output.speakers");
+        add(&mut g, 10, "player", "Stream/Output/Audio");
+        add(&mut g, 11, "peak-meter", "Stream/Input/Audio");
+        g.nodes.get_mut(&1).unwrap().audio.muted = Some(true);
+        g.nodes.get_mut(&10).unwrap().audio.muted = Some(false);
+        g.nodes
+            .get_mut(&11)
+            .unwrap()
+            .properties
+            .insert("stream.monitor".into(), "true".into());
+        link(&mut g, 10, 1);
+        link(&mut g, 10, 11);
+
+        assert!(!master_targets(&g).outputs.contains_key(&10));
+        assert_eq!(master_snapshot(&g)["anyAudible"], false);
+
+        add(&mut g, 12, "filter", "Audio/Filter");
+        link(&mut g, 10, 12);
+        link(&mut g, 12, 11);
+        assert!(master_targets(&g).outputs.contains_key(&10));
         assert_eq!(master_snapshot(&g)["anyAudible"], true);
     }
 

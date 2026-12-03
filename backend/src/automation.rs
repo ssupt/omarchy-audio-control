@@ -1,7 +1,7 @@
 //! Event-driven rule and output-group reconciliation. A UI subscription is a
 //! lease: disabling the plugin prevents new automatic changes.
 use crate::native::{Graph, Node};
-use crate::storage;
+use crate::{routing, storage};
 use serde_json::{Value, json};
 
 fn class(node: &Node) -> &str {
@@ -49,6 +49,17 @@ pub fn signature(graph: &Graph, rules: &Value) -> String {
     } else {
         Value::Null
     };
+    let recording_loopbacks = if rules["appRules"]
+        .as_array()
+        .is_some_and(|items| items.iter().any(|rule| rule["direction"] == "recording"))
+    {
+        json!([
+            crate::native::catalog::input_loopbacks(graph),
+            crate::native::catalog::recording_route_loopbacks(graph)
+        ])
+    } else {
+        Value::Null
+    };
     let defaults = if rules["pendingDefaultRoutes"]
         .as_array()
         .is_some_and(|pending| !pending.is_empty())
@@ -65,6 +76,7 @@ pub fn signature(graph: &Graph, rules: &Value) -> String {
         graph.ready,
         topology,
         routes,
+        recording_loopbacks,
         rules["appRules"],
         rules["pendingDefaultRoutes"],
         defaults,
@@ -122,7 +134,7 @@ pub fn routes(graph: &Graph, rules: &Value) -> Vec<PlannedRoute> {
             .find(|r| r["app"] == app && r["direction"] == direction.name())
         {
             let mut targets = graph.nodes.values().filter(|n| {
-                crate::routing::endpoint_available(graph, n, direction)
+                routing::route_available(graph, n, direction, routing::Mode::Override)
                     && rule["target"] == n.name
                     && !n.serial.is_empty()
             });
@@ -132,10 +144,14 @@ pub fn routes(graph: &Graph, rules: &Value) -> Vec<PlannedRoute> {
             if targets.next().is_some() {
                 continue;
             }
-            if crate::routing::target(graph, stream, direction)
-                .ok()
-                .flatten()
-                .is_some_and(|current| current.id == target.id && current.serial == target.serial)
+            let live = routing::endpoint_available(graph, target, direction);
+            if live
+                && crate::routing::target(graph, stream, direction)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|current| {
+                        current.id == target.id && current.serial == target.serial
+                    })
                 && crate::routing::explicit(graph, stream).unwrap_or(false)
             {
                 continue;
@@ -149,7 +165,8 @@ pub fn routes(graph: &Graph, rules: &Value) -> Vec<PlannedRoute> {
                 "override",
                 target.id,
                 target.serial,
-                target.name
+                target.name,
+                live
             ])
             .to_string();
             result.push(PlannedRoute {

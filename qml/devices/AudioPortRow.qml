@@ -11,6 +11,7 @@ CursorSurface {
   required property bool menuEnabled
   property string detail: port.direction === "output" ? "Output port" : "Input port"
   property bool canReset: false
+  property string resetLabel: "Reset"
   property string fontFamily: Style.font.family
   property bool menuReportedOpen: false
 
@@ -93,7 +94,7 @@ CursorSurface {
       id: resetButton
       visible: root.canReset
       enabled: root.menuEnabled
-      text: "Reset"
+      text: root.resetLabel
       tooltipText: "Restore Auto and restart WirePlumber"
       foreground: root.foreground
       fontFamily: root.fontFamily

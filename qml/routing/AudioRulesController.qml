@@ -20,8 +20,8 @@ Item {
   readonly property var nodeGroups: Model.classifyAudioNodes(nodes)
   readonly property var sinks: nodeGroups.sinks
   readonly property var sources: nodeGroups.sources
-  readonly property var inputLoopbacks: service && service.ready ? service.inputLoopbacks : null
-  readonly property var liveSources: buildLiveSources()
+  readonly property var liveSources: usableSources(service && service.ready ? service.inputLoopbacks : null)
+  readonly property var routeSources: usableSources(service && service.ready ? service.recordingRouteLoopbacks : null)
   readonly property var playbackStreams: nodeGroups.playbackStreams
   readonly property var recordingStreams: nodeGroups.recordingStreams
   readonly property var outputGroups: rules && rules.outputGroups ? rules.outputGroups : []
@@ -65,11 +65,11 @@ Item {
     return values
   }
 
-  function buildLiveSources() {
+  function usableSources(loopbacks) {
     var values = []
     for (var i = 0; i < sources.length && i < 512; i++) {
       var node = sources[i]
-      if (Model.usableInputNode(node, inputLoopbacks)) values.push(node)
+      if (Model.usableInputNode(node, loopbacks)) values.push(node)
     }
     return values
   }
@@ -209,7 +209,7 @@ Item {
     if (target === "") return info
     var groups = [
       { nodes: sinks, direction: "playback" },
-      { nodes: liveSources, direction: "recording" }
+      { nodes: routeSources, direction: "recording" }
     ]
     for (var g = 0; g < groups.length; g++) {
       for (var i = 0; i < groups[g].nodes.length && i < 512; i++) {
@@ -255,7 +255,7 @@ Item {
 
   function optionsFor(direction, storedTarget) {
     var recording = direction === "recording"
-    var devices = recording ? liveSources : sinks
+    var devices = recording ? routeSources : sinks
     var options = [{
       value: "",
       label: recording ? "Follow default input" : "Follow default output"
@@ -278,7 +278,7 @@ Item {
   function buildTargetOptions() {
     var options = []
     var seen = []
-    var groups = [sinks, liveSources]
+    var groups = [sinks, routeSources]
     for (var g = 0; g < groups.length; g++) {
       for (var i = 0; i < groups[g].length && i < 512 && options.length < 512; i++) {
         var name = Model.nodeName(groups[g][i])
