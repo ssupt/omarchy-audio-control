@@ -535,10 +535,12 @@ with tempfile.TemporaryDirectory(prefix='audio-routing-') as temporary, ExitStac
         device.send_signal(signal.SIGWINCH)
         client.wait_state(lambda s: s.get('catalogReady') and s['outputs']['availability'].get(output) is False)
         assert identity(output) == hardware
-        assert linked(player_name, output)
-        assert client.request('node.level', dict(identity=hardware, muted=True))['outcome'] == 'applied'
-        assert node(output)['audio']['muted'] is True
-        assert client.request('node.level', dict(identity=hardware, muted=False))['outcome'] == 'applied'
+        until(lambda: linked(player_name, output))
+        for muted in (True, False):
+            assert client.request('node.level', dict(identity=hardware, muted=muted))['outcome'] == 'applied'
+            client.wait_state(lambda s: s['generation'] == hardware['generation'] and any(
+                n['id'] == hardware['id'] and n['serial'] == hardware['serial']
+                and n['audio']['muted'] is muted for n in s['nodes']))
         assert select('audio_test_output', hardware)['outcome'] == 'applied'
         until(lambda: linked(player_name, 'audio_test_output'))
         rejected('default.set', dict(identity=hardware), {'invalid_target'})
