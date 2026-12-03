@@ -8,6 +8,7 @@ CursorSurface {
 
   required property var definition
   required property real value
+  property bool wheelAdjustsSliders: false
   property string fontFamily: Style.font.family
 
   signal committed(real value)
@@ -71,6 +72,7 @@ CursorSurface {
 
     AudioSlider {
       id: slider
+      wheelAdjustsSliders: root.wheelAdjustsSliders
       width: parent.width
       minimum: 0
       maximum: 1

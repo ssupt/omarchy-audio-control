@@ -14,6 +14,7 @@ Item {
   property real minimum: 0
   property real maximum: 1
   property real step: 0.05
+  property bool wheelAdjustsSliders: false
   property bool integer: false
   property bool hasCursor: false
   property color trackColor: Style.selectedFillFor(
@@ -203,7 +204,10 @@ Item {
       if (mouse.button === Qt.RightButton) root.rightClicked()
     }
     onWheel: function(wheel) {
-      if (wheel.angleDelta.y === 0) return
+      if (!root.wheelAdjustsSliders || wheel.angleDelta.y === 0) {
+        wheel.accepted = false
+        return
+      }
       var delta = wheel.angleDelta.y > 0 ? root.step : -root.step
       var next = Math.max(root.minimum, Math.min(root.maximum, root.liveValue + delta))
       if (root.integer) next = Math.round(next)

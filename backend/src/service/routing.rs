@@ -70,7 +70,7 @@ impl Service {
             .nodes
             .get(&params.id)
             .ok_or_else(|| Failure::new("unavailable", "Audio endpoint disappeared"))?;
-        if target.name != params.name || routing::endpoint_direction(target) != Some(direction) {
+        if target.name != params.name || !routing::endpoint_available(&graph, target, direction) {
             return Err(Failure::new(
                 "conflict",
                 "Audio endpoint changed before selection",
@@ -107,7 +107,7 @@ impl Service {
         let app = crate::automation::app(stream);
         let direction = routing::stream_direction(stream)
             .ok_or_else(|| Failure::new("invalid_target", "Node is not an application stream"))?;
-        let target = routing::endpoint(&graph, &params.target, direction)?
+        let target = routing::route_endpoint(&graph, &params.target, direction, params.mode)?
             .name
             .clone();
         let storage = self.storage.clone().ok_or_else(|| {
@@ -224,7 +224,7 @@ impl Service {
         if graph.ready && graph.connected {
             let default_target = routing::default_name(&graph, direction).and_then(|name| {
                 let mut matches = graph.nodes.values().filter(|n| {
-                    routing::endpoint_direction(n) == Some(direction)
+                    routing::endpoint_available(&graph, n, direction)
                         && n.name == name
                         && !n.serial.is_empty()
                 });

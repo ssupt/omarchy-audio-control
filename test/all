@@ -302,10 +302,10 @@ assert.deepEqual(model.streamOutputOptions([defaultOutput, headphones], defaultO
   { value: 'override:10', label: 'Always use Desk Speakers' },
   { value: 'override:11', label: 'Always use Headphones' }
 ])
-assert.equal(model.streamRouteDestinationCount(
-  model.streamOutputOptions([defaultOutput], defaultOutput)), 1)
-assert.equal(model.streamRouteDestinationCount(
-  model.streamOutputOptions([defaultOutput, headphones], defaultOutput)), 2)
+assert.equal(model.streamCanChangeDestination(
+  model.streamOutputOptions([defaultOutput], defaultOutput), '10'), false)
+assert.equal(model.streamCanChangeDestination(
+  model.streamOutputOptions([defaultOutput, headphones], defaultOutput), '10'), true)
 assert.deepEqual(model.recordingInputOptions([defaultInput, headsetInput], defaultInput), [
   { value: 'default:20', label: 'Follow default input' },
   { value: 'override:20', label: 'Always use Desk Microphone' },
@@ -317,12 +317,19 @@ assert.deepEqual(model.streamOutputOptions([headphones], defaultOutput), [
   { value: 'default:10', label: 'Follow default output' },
   { value: 'override:11', label: 'Always use Headphones' }
 ])
-assert.equal(model.streamRouteDestinationCount(
-  model.streamOutputOptions([headphones], defaultOutput)), 2)
-assert.equal(model.streamRouteDestinationCount([
+assert.equal(model.streamCanChangeDestination(
+  model.streamOutputOptions([headphones], defaultOutput), '10'), true)
+assert.deepEqual(model.streamOutputOptions([headphones], null), [
+  { value: 'override:11', label: 'Always use Headphones' }
+])
+assert.equal(model.streamCanChangeDestination(
+  model.streamOutputOptions([headphones], null), '10'), true)
+assert.equal(model.streamCanChangeDestination(
+  model.streamOutputOptions([headphones], null), ''), false)
+assert.equal(model.streamCanChangeDestination([
   { value: 'default:10' }, { value: 'override:10' },
   { value: 'invalid' }, null
-]), 1)
+], '10'), false)
 assert.deepEqual(model.streamOutputOptions([
   defaultOutput,
   { name: 'duplicate-default', ready: true, properties: { 'object.serial': 10 } },
@@ -626,6 +633,13 @@ assert.equal(model.outputVolumeNode([{...hardwareOutput, properties:{'object.ser
 assert.equal(model.outputVolumeNode([hardwareOutput], {...selectedDsp, properties:{'object.serial':'301'}}, outputState).id, 30)
 assert.equal(model.outputVolumeNode([hardwareOutput], selectedDsp, null), selectedDsp)
 assert.equal(model.outputVolumeNode(Array(4097).fill(hardwareOutput), selectedDsp, outputState), selectedDsp)
+const dummyOutput = { ...hardwareOutput, id: 8, name: 'auto_null',
+  properties: { 'object.serial': '800', 'wireplumber.is-fallback': 'true' } }
+assert.deepEqual(model.classifyAudioNodes([dummyOutput, hardwareOutput]).sinks, [hardwareOutput])
+assert.equal(model.outputDefaultNode([dummyOutput, selectedDsp, hardwareOutput], dummyOutput, outputState), selectedDsp)
+assert.equal(model.outputDefaultNode([selectedDsp, hardwareOutput], hardwareOutput, outputState), hardwareOutput)
+assert.equal(model.outputDefaultNode([dummyOutput, hardwareOutput], dummyOutput, outputState), null)
+assert.equal(model.outputDefaultNode([selectedDsp, selectedDsp], null, outputState), null)
 const diagnostics = model.normalizeAudioDiagnostics({
   version: 1,
   healthy: true,
@@ -927,6 +941,7 @@ cat >"$menu_file" <<'EOF'
   "personal.notes": {"label":"URL // stays literal"}, // trailing JSONC comma
 }
 EOF
+cp -- "$menu_file" "$menu_tmp/expected.jsonc"
 AUDIO_CONTROL_MENU_FILE="$menu_file" AUDIO_CONTROL_SKIP_MENU_REFRESH=1 \
   "$ROOT/scripts/audio-menu-entry" install
 AUDIO_CONTROL_MENU_FILE="$menu_file" AUDIO_CONTROL_SKIP_MENU_REFRESH=1 \
@@ -937,6 +952,41 @@ grep -q 'URL // stays literal' "$menu_file" || fail "JSONC string was treated as
 AUDIO_CONTROL_MENU_FILE="$menu_file" AUDIO_CONTROL_SKIP_MENU_REFRESH=1 \
   "$ROOT/scripts/audio-menu-entry" remove
 ! grep -q '"setup.audio"' "$menu_file" || fail "JSONC trailing-comma removal"
+cmp -s "$menu_file" "$menu_tmp/expected.jsonc" || fail "menu removal changed an existing trailing comma or comment"
+
+cat >"$menu_file" <<'EOF'
+{
+  "personal.first": {"label":"First"}
+  // Added by ssupt.audio-control
+  ,"setup.audio": {
+    "label":"Audio // literal",
+    "action":"Show \"Audio\""
+  }, /* Keep this comment */ "personal.last": {"label":"Last"}
+}
+EOF
+AUDIO_CONTROL_MENU_FILE="$menu_file" AUDIO_CONTROL_SKIP_MENU_REFRESH=1 \
+  "$ROOT/scripts/audio-menu-entry" remove
+cat >"$menu_tmp/expected.jsonc" <<'EOF'
+{
+  "personal.first": {"label":"First"}
+  , /* Keep this comment */ "personal.last": {"label":"Last"}
+}
+EOF
+cmp -s "$menu_file" "$menu_tmp/expected.jsonc" || fail "menu removal changed a same-line property or comment"
+
+cat >"$menu_file" <<'EOF'
+{
+  // Added by ssupt.audio-control
+  "setup.audio": {"label":"Audio" /* Possibly a user comment */},
+  "personal.notes": {"label":"Notes"}
+}
+EOF
+cp -- "$menu_file" "$menu_tmp/expected.jsonc"
+if AUDIO_CONTROL_MENU_FILE="$menu_file" AUDIO_CONTROL_SKIP_MENU_REFRESH=1 \
+    "$ROOT/scripts/audio-menu-entry" remove >/dev/null 2>&1; then
+  fail "ambiguous marked JSONC property was removed"
+fi
+cmp -s "$menu_file" "$menu_tmp/expected.jsonc" || fail "ambiguous marked JSONC property changed"
 
 printf '%s\n' '{"nested":{"setup.audio":{"label":"nested /* literal */"}}}' >"$menu_file"
 AUDIO_CONTROL_MENU_FILE="$menu_file" AUDIO_CONTROL_SKIP_MENU_REFRESH=1 \

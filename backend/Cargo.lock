@@ -347,6 +347,7 @@ name = "omarchy-audio-service"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "libloading",
  "libpulse-binding",
  "pipewire",
  "serde",

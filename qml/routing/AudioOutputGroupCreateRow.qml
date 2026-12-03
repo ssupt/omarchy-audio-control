@@ -3,6 +3,7 @@ import QtQuick.Controls
 import qs.Ui
 import qs.Commons
 import qs.Commons as Commons
+import "../components"
 
 CursorSurface {
   id: root
@@ -47,9 +48,6 @@ CursorSurface {
     memberMenuReportedOpen = next
     menuToggled(next)
   }
-  function syncMemberValues() {
-    memberSelect.values = root.selectedMembers || []
-  }
   function syncNameText() {
     if (groupNameField.text !== root.groupName) groupNameField.text = root.groupName
   }
@@ -59,11 +57,7 @@ CursorSurface {
   }
 
   onGroupNameChanged: syncNameText()
-  onSelectedMembersChanged: syncMemberValues()
-  Component.onCompleted: {
-    syncNameText()
-    syncMemberValues()
-  }
+  Component.onCompleted: syncNameText()
   Component.onDestruction: reportMemberMenu(false)
 
   Row {
@@ -102,14 +96,14 @@ CursorSurface {
       onActiveFocusChanged: if (activeFocus) root.cursorRequested()
     }
 
-    MultiSelect {
+    AudioDropdown {
       id: memberSelect
       width: parent.width - groupNameField.width - createButton.width - parent.spacing * 2
       showLabel: false
-      values: []
+      multiple: true
+      values: root.selectedMembers || []
       options: root.options
       triggerLabel: "Choose at least two outputs"
-      noSelectionText: "Choose at least two outputs"
       emptyText: "Connect two outputs to create a group"
       hasCursor: root.hasCursor
       enabled: !root.busy && root.options.length >= 2
@@ -118,7 +112,7 @@ CursorSurface {
       fontFamily: root.fontFamily
 
       onHovered: function(on) { if (on) root.cursorRequested() }
-      onChanged: function(values) { root.membersEdited(values) }
+      onSelectionChanged: function(values) { root.membersEdited(values) }
       onPopupOpenChanged: root.reportMemberMenu(popupOpen)
     }
 

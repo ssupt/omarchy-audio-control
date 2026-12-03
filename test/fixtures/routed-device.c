@@ -32,6 +32,7 @@ struct fixture {
     unsigned port_requests;
     bool profile_mode;
     bool profile_loopback;
+    bool pcm;
     int missing_headset_endpoint;
     uint32_t device_id;
     uint32_t active_profile;
@@ -258,6 +259,13 @@ static void bound(void *data, uint32_t id) {
             "adapter.auto-port-config", "{ mode = dsp monitor = true position = preserve }",
             "card.profile.device", i ? "0" : "4",
             "bluez5.loopback", f->profile_loopback && i ? "true" : "false", NULL);
+        if (f->pcm && i == 0) {
+            pw_properties_set(props, "node.name", "alsa_output.test_pcm");
+            pw_properties_set(props, "api.alsa.pcm.card", "99999");
+            pw_properties_set(props, "api.alsa.pcm.device", "0");
+            pw_properties_set(props, "audio.rate", "48000");
+            pw_properties_set(props, "audio.format", "S16LE");
+        }
         f->nodes[i] = pw_core_create_object(f->core, "adapter", PW_TYPE_INTERFACE_Node,
                                           PW_VERSION_NODE, &props->dict, 0);
         pw_properties_free(props);
@@ -282,6 +290,7 @@ static void toggle_availability(void *data, int signal) {
 static void toggle_catalog(void *data, int signal) {
     struct fixture *f = data;
     f->catalog_changed = !f->catalog_changed;
+    if (f->profile_loopback) f->active_profile = f->catalog_changed ? 3 : 1;
     f->active_ports[0] = f->catalog_changed ? 3 : 2;
     for (unsigned i = 0; i < 4; i++) f->params[i].flags ^= SPA_PARAM_INFO_SERIAL;
     info(f);
@@ -296,6 +305,7 @@ int main(int argc, char **argv) {
     struct fixture f = { .pending = -1, .pending_profile = -1, .active_profile = 1, .profile_mode = argc > 2, .active_ports = {2, 7},
         .volumes = {{.008f, .027f}, {.064f, .125f}}, .control = argc > 1 ? argv[1] : NULL };
     for (int i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "--pcm") == 0) f.pcm = true;
         if (strcmp(argv[i], "--loopback") == 0) f.profile_loopback = true;
         if (strcmp(argv[i], "--missing-headset-sink") == 0) f.missing_headset_endpoint = 1;
         if (strcmp(argv[i], "--missing-headset-source") == 0) f.missing_headset_endpoint = 2;
@@ -317,6 +327,7 @@ int main(int argc, char **argv) {
     f.core = pw_context_connect(context, NULL, 0);
     assert(f.core);
     struct pw_properties *props = pw_properties_new("device.name", "audio_test_device", NULL);
+    if (f.pcm) pw_properties_set(props, "device.api", "alsa");
     if (argc > 3) pw_properties_set(props, "device.api", "bluez5");
     if (argc > 3) pw_properties_set(props, "api.bluez5.address", "AA:BB:CC:DD:EE:FF");
     struct pw_proxy *proxy = pw_core_export(f.core, SPA_TYPE_INTERFACE_Device, &props->dict, &f.device, 0);

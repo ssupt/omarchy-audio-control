@@ -138,23 +138,32 @@ menu_has_entry() {
       and (.[0] | has("setup.audio"))' >/dev/null 2>&1
 }
 
-# Report the root object's closing line/column, whether the generated property
-# already exists, and whether the object has any content. This intentionally
-# lexes JSONC instead of using line-oriented regular expressions: comments,
-# strings containing comment markers, and a closing brace on the same line as
-# the object are all valid menu files.
+# Locate the root object for installation or the marked root property for
+# removal. Offsets are bytes so edits preserve comments and adjacent properties.
 inspect_menu() {
-  awk '
+  awk -v mode="${1:-install}" -v marker="$marker" '
     function invalid() { exit 2 }
+    function finish_entry(delimiter) {
+      if (!marked_entry) return
+      entry_end = last_position + 1
+      entry_end_line = last_line
+      if (entry_comment && entry_comment < entry_end) invalid()
+      if (delimiter == ",") remove_comma = position
+      else if (preceding_comma >= line_start[entry_start_line])
+        remove_comma = preceding_comma
+      marked_entry = 0
+    }
     {
       line = $0
       sub(/\r$/, "", line)
-      line_comment = 0
+      line_start[NR] = size
+      size += length($0) + 1
+      if (mode == "remove") lines[NR] = $0
       for (column = 1; column <= length(line); column++) {
         character = substr(line, column, 1)
         next_character = substr(line, column + 1, 1)
+        position = line_start[NR] + column - 1
 
-        if (line_comment) break
         if (block_comment) {
           if (character == "*" && next_character == "/") {
             block_comment = 0
@@ -172,6 +181,8 @@ inspect_menu() {
           } else if (character == "\"") {
             in_string = 0
             last_significant = "\""
+            last_position = position
+            last_line = NR
             if (key_candidate) {
               pending_key = (string_value == "setup.audio")
               key_candidate = 0
@@ -183,12 +194,14 @@ inspect_menu() {
         }
 
         if (character == "/" && next_character == "/") {
-          line_comment = 1
-          column++
-          continue
+          if (mode == "remove" && object_depth == 1 && array_depth == 0 &&
+              line == marker) marker_line = NR
+          if (!entry_comment && (marked_entry || pending_key)) entry_comment = position
+          break
         }
         if (character == "/" && next_character == "*") {
           block_comment = 1
+          if (!entry_comment && (marked_entry || pending_key)) entry_comment = position
           column++
           continue
         }
@@ -200,6 +213,13 @@ inspect_menu() {
             entry_count++
             if (entry_count > 1) invalid()
             has_entry = 1
+            if (mode == "remove" && key_marker_line) {
+              entry_marker_line = key_marker_line
+              entry_start = key_position
+              entry_start_line = key_line
+              preceding_comma = root_comma
+              marked_entry = 1
+            }
             pending_key = 0
             expect_key = 0
             continue
@@ -215,11 +235,26 @@ inspect_menu() {
           continue
         }
 
+        if (object_depth == 1 && array_depth == 0 && (character == "," || character == "}")) {
+          finish_entry(character)
+          if (character == ",") root_comma = position
+        }
+        last_position = position
+        last_line = NR
         if (character == "\"") {
           in_string = 1
           escaped = 0
           string_value = ""
           key_candidate = (object_depth == 1 && array_depth == 0 && expect_key)
+          if (key_candidate && mode == "remove") {
+            entry_comment = 0
+            key_position = position
+            key_line = NR
+            key_marker_line = 0
+            if (marker_line && NR == marker_line + 1 &&
+                substr(line, 1, column - 1) ~ /^[[:space:]]*,?[[:space:]]*$/)
+              key_marker_line = marker_line
+          }
           if (object_depth == 1 && array_depth == 0) has_content = 1
           continue
         }
@@ -266,6 +301,22 @@ inspect_menu() {
     END {
       if (!root_started || !root_closed || object_depth != 0 || array_depth != 0 ||
           block_comment || in_string) exit 2
+      if (mode == "remove") {
+        if (!entry_marker_line) exit
+        marker_start = line_start[entry_marker_line]
+        marker_end = line_start[entry_marker_line + 1]
+        prefix = substr(lines[entry_start_line], 1, entry_start - line_start[entry_start_line])
+        suffix = substr(lines[entry_end_line], entry_end - line_start[entry_end_line] + 1)
+        if ((prefix ~ /^[[:space:]]*$/ ||
+             (remove_comma < entry_start &&
+              remove_comma >= line_start[entry_start_line])) && suffix ~ /^[[:space:]]*$/) {
+          entry_start = line_start[entry_start_line]
+          entry_end = line_start[entry_end_line] + length(lines[entry_end_line]) + 1
+          if (remove_comma >= entry_start && remove_comma < entry_end) remove_comma = 0
+        }
+        printf "%d\t%d\t%d\t%d\t%d\n", marker_start, marker_end, entry_start, entry_end, remove_comma
+        exit
+      }
       printf "%d\t%d\t%d\t%d\t%d\n", closing_line, closing_column,
         has_entry ? 1 : 0, has_content ? 1 : 0, root_trailing_comma ? 1 : 0
     }
@@ -344,46 +395,38 @@ install_entry() {
 }
 
 remove_entry() {
+  local edits marker_start marker_end entry_start entry_end comma menu_text
   [[ -f $menu_file ]] || return
-  validate_menu && inspect_menu >/dev/null || {
+  validate_menu || {
     echo "Audio menu configuration is not valid JSONC" >&2
     exit 1
   }
-  mapfile -t lines <"$menu_file"
-  tmp=$(mktemp "${menu_file}.tmp.XXXXXX")
-  trap 'rm -f -- "$tmp"' EXIT
-  entry_pattern='^[[:space:]]*,?[[:space:]]*"setup\.audio"[[:space:]]*:'
-  skip_entry=0
-  pending_marker=""
-  for line in "${lines[@]}"; do
-    trimmed=${line%$'\r'}
-    if [[ $trimmed == "$marker" ]]; then
-      if (( skip_entry )); then
-        printf '%s\n' "$pending_marker"
-      fi
-      pending_marker=$line
-      skip_entry=1
-      continue
-    fi
-    if (( skip_entry )) && [[ $trimmed =~ $entry_pattern ]]; then
-      pending_marker=""
-      skip_entry=0
-      continue
-    fi
-    if (( skip_entry )); then
-      printf '%s\n' "$pending_marker"
-      pending_marker=""
-      skip_entry=0
-    fi
-    printf '%s\n' "$line"
-  done >"$tmp"
-  if (( skip_entry )); then
-    printf '%s\n' "$pending_marker" >>"$tmp"
-  fi
-  validate_menu "$tmp" || {
-    echo "Could not remove the audio menu entry safely" >&2
+  edits=$(inspect_menu remove) || {
+    echo "Could not identify the audio menu entry safely" >&2
     exit 1
   }
+  [[ -n $edits ]] || return 0
+  IFS=$'\t' read -r marker_start marker_end entry_start entry_end comma <<<"$edits"
+  IFS= read -r -d '' menu_text <"$menu_file" || true
+  tmp=$(mktemp "${menu_file}.tmp.XXXXXX")
+  trap 'rm -f -- "$tmp"' EXIT
+  if (( comma >= entry_end )); then
+    menu_text=${menu_text:0:comma}${menu_text:comma+1}
+  fi
+  menu_text=${menu_text:0:entry_start}${menu_text:entry_end}
+  menu_text=${menu_text:0:marker_start}${menu_text:marker_end}
+  if (( comma > 0 && comma < entry_start )); then
+    if (( comma >= marker_end )); then
+      comma=$((comma - marker_end + marker_start))
+    fi
+    menu_text=${menu_text:0:comma}${menu_text:comma+1}
+  fi
+  printf '%s' "$menu_text" >"$tmp"
+  # jq also catches an escaped spelling of the key left by a duplicate entry.
+  if ! validate_menu "$tmp" || menu_has_entry "$tmp"; then
+    echo "Could not remove the audio menu entry safely" >&2
+    exit 1
+  fi
   chmod 600 -- "$tmp"
   mv -f -- "$tmp" "$menu_file"
   trap - EXIT

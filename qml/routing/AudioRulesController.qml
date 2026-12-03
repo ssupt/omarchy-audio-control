@@ -20,7 +20,9 @@ Item {
   readonly property var nodeGroups: Model.classifyAudioNodes(nodes)
   readonly property var sinks: nodeGroups.sinks
   readonly property var sources: nodeGroups.sources
-  readonly property var liveSources: buildLiveSources()
+  readonly property var liveSources: usableSources(service && service.ready ? service.inputLoopbacks : null)
+  readonly property var routeSources: usableSources(service && service.ready ? service.recordingRouteLoopbacks : null)
+  readonly property var sinkAvailability: service && service.ready ? service.outputs.availability : null
   readonly property var playbackStreams: nodeGroups.playbackStreams
   readonly property var recordingStreams: nodeGroups.recordingStreams
   readonly property var outputGroups: rules && rules.outputGroups ? rules.outputGroups : []
@@ -64,17 +66,11 @@ Item {
     return values
   }
 
-  function buildLiveSources() {
+  function usableSources(loopbacks) {
     var values = []
     for (var i = 0; i < sources.length && i < 512; i++) {
       var node = sources[i]
-      try {
-        if (node && node.ready === true && !!node.audio
-            && Model.nodeName(node) !== "" && Model.isAudioSource(node)
-            && !Model.isMonitorSource(node)
-            && !Model.isInternalAudioNode(Model.nodeName(node), Model.nodeProps(node)))
-          values.push(node)
-      } catch (_error) { }
+      if (Model.usableInputNode(node, loopbacks)) values.push(node)
     }
     return values
   }
@@ -214,7 +210,7 @@ Item {
     if (target === "") return info
     var groups = [
       { nodes: sinks, direction: "playback" },
-      { nodes: liveSources, direction: "recording" }
+      { nodes: routeSources, direction: "recording" }
     ]
     for (var g = 0; g < groups.length; g++) {
       for (var i = 0; i < groups[g].nodes.length && i < 512; i++) {
@@ -255,12 +251,14 @@ Item {
   function targetIsLive(name) {
     var group = groupForSink(name)
     if (Model.isOutputGroupSink(name)) return !!group && outputGroupAvailable(group)
-    return liveTargetInfo(name).count === 1
+    var info = liveTargetInfo(name)
+    return info.count === 1 && (info.direction !== "playback"
+      || Model.mapValue(sinkAvailability, name, true) !== false)
   }
 
   function optionsFor(direction, storedTarget) {
     var recording = direction === "recording"
-    var devices = recording ? liveSources : sinks
+    var devices = recording ? routeSources : sinks
     var options = [{
       value: "",
       label: recording ? "Follow default input" : "Follow default output"
@@ -283,7 +281,7 @@ Item {
   function buildTargetOptions() {
     var options = []
     var seen = []
-    var groups = [sinks, liveSources]
+    var groups = [sinks, routeSources]
     for (var g = 0; g < groups.length; g++) {
       for (var i = 0; i < groups[g].length && i < 512 && options.length < 512; i++) {
         var name = Model.nodeName(groups[g][i])
@@ -297,8 +295,7 @@ Item {
   }
 
   function directionForTarget(name) {
-    var info = liveTargetInfo(name)
-    return info.count === 1 ? info.direction : ""
+    return targetIsLive(name) ? liveTargetInfo(name).direction : ""
   }
 
   function buildManagedDevices() {

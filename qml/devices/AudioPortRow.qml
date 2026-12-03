@@ -9,12 +9,16 @@ CursorSurface {
   required property var port
   required property int rowIndex
   required property bool menuEnabled
+  property string detail: port.direction === "output" ? "Output port" : "Input port"
+  property bool canReset: false
+  property string resetLabel: "Reset"
   property string fontFamily: Style.font.family
   property bool menuReportedOpen: false
 
   signal cursorRequested()
   signal portSelected(string value)
   signal menuToggled(bool open)
+  signal resetRequested()
 
   width: parent ? parent.width : 0
   implicitHeight: Math.max(portLabels.implicitHeight, portDropdown.implicitHeight) + Style.space(18)
@@ -58,7 +62,7 @@ CursorSurface {
       Text {
         textFormat: Text.PlainText
         width: parent.width
-        text: root.port.direction === "output" ? "Output port" : "Input port"
+        text: root.detail
         color: Qt.darker(root.foreground, 1.35)
         font.family: root.fontFamily
         font.pixelSize: Style.font.caption
@@ -69,6 +73,7 @@ CursorSurface {
     AudioDropdown {
       id: portDropdown
       width: parent.width - portLabels.width - parent.spacing
+        - (resetButton.visible ? resetButton.width + parent.spacing : 0)
       showLabel: false
       popupDirection: "down"
       value: String(root.port.activePort || "")
@@ -83,6 +88,18 @@ CursorSurface {
       onHovered: function(on) { if (on) root.cursorRequested() }
       onChanged: function(value) { root.portSelected(value) }
       onPopupOpenChanged: root.reportMenu(popupOpen)
+    }
+
+    Button {
+      id: resetButton
+      visible: root.canReset
+      enabled: root.menuEnabled
+      text: root.resetLabel
+      tooltipText: "Restore Auto and restart WirePlumber"
+      foreground: root.foreground
+      fontFamily: root.fontFamily
+      anchors.verticalCenter: parent.verticalCenter
+      onClicked: root.resetRequested()
     }
   }
 

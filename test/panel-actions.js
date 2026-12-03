@@ -52,6 +52,8 @@ function panel() {
     ['var', 'masterState'],
     ['bool', 'activeRecordingMuted'],
     ['bool', 'anyAudible'],
+    ['bool', 'outputDevicesExpandable'],
+    ['bool', 'inputDevicesExpandable'],
     ['bool', 'outputDevicesCollapsed'],
     ['bool', 'inputDevicesCollapsed'],
     ['var', 'activeOutputRowNode'],
@@ -92,6 +94,48 @@ function panel() {
   assert.equal(p.setDefaultDevice(output, null, 'output'), false)
   assert.equal(requests.length, 1, 'A conflicting transaction must stay guarded')
   assert(p.interactionError)
+}
+
+{
+  const { context: p, output, levels } = panel()
+  const dummy = node(9)
+  dummy.name = 'auto_null'
+  dummy.isSink = true
+  output.isSink = true
+  const identity = { generation: 'g', id: output.id, serial: String(output.id) }
+  const outputs = { volume: { source: identity, target: identity } }
+  p.nodes = [dummy, output]
+  p.sink = Model.outputDefaultNode(p.nodes, dummy, outputs)
+  p.volumeSink = Model.outputVolumeNode(p.nodes, p.sink, outputs)
+  assert.equal(p.sink, output)
+  assert.equal(p.volumeSink, output)
+  assert.equal(p.setOutputVolume(.55), .55)
+  assert.deepEqual(levels.map(change => change.node), [output])
+  p.sink = Model.outputDefaultNode(p.nodes, dummy, null)
+  p.volumeSink = p.sink
+  p.hasOutput = false
+  p.outputVolume = 0
+  assert.equal(p.sink, null)
+  assert.equal(p.outputVolumeName(0, false), 'Output unavailable')
+  assert.equal(p.setOutputVolume(.55), 0)
+  assert.equal(levels.length, 1)
+}
+
+{
+  const { context: p, input } = panel()
+  input.name = 'bluez_input.earbuds'
+  input.isSink = false
+  input.properties['bluez5.loopback'] = true
+  p.inputLoopbacks = {}
+  assert.equal(p.usableInputNode(input), false)
+  p.inputLoopbacks = { [input.id]: 'old-serial' }
+  assert.equal(p.usableInputNode(input), false)
+  p.inputLoopbacks = { [input.id]: String(input.id) }
+  assert.equal(p.usableInputNode(input), true)
+  p.inputLoopbacks = {}
+  assert.equal(p.usableInputNode(input), false)
+  delete input.properties['bluez5.loopback']
+  assert.equal(p.usableInputNode(input), true)
 }
 
 for (const action of ['toggleOutputMute', 'toggleInputMute', 'adjustVolume']) {
@@ -222,6 +266,22 @@ for (const action of ['toggleOutputMute', 'toggleInputMute', 'adjustVolume']) {
   p.setOutputVolume(1.0) // release
   assert.equal(sent.filter(r => r.method === 'node.level').length, 1,
     'In-flight slider moves must coalesce instead of flooding the protocol queue')
+  // Opening Devices or checking its supported formats while a slider write is
+  // in flight must preserve the queued release position.
+  const pcm = { Model, service: serviceContext, active: true, available: true,
+    busy: false, loading: false, servicePcmBusy: false, saved: {}, probed: {}, pendingResets: [] }
+  pcm.root = pcm
+  vm.createContext(pcm)
+  const pcmSource = fs.readFileSync(require.resolve('../qml/devices/AudioPcmController.qml'), 'utf8')
+  for (const match of pcmSource.matchAll(/^  function \w+\([^\n]*\) \{[\s\S]*?^  \}/gm))
+    vm.runInContext(match[0], pcm)
+  pcm.read()
+  assert.equal(sent.at(-1).method, 'pcm.read')
+  const pcmDevice = { name: 'alsa_output.test', identity: { generation: 'g1', id: 1, serial: '1' } }
+  reply(sent.at(-1), { overrides: {}, pendingResets: [pcmDevice.name] })
+  pcm.choose(pcmDevice, 'probe')
+  assert.equal(sent.at(-1).method, 'pcm.probe')
+  reply(sent.at(-1), [])
   while (sent.some(r => r.method === 'node.level' && !r._done)) {
     const next = sent.find(r => r.method === 'node.level' && !r._done)
     next._done = true
@@ -229,6 +289,16 @@ for (const action of ['toggleOutputMute', 'toggleInputMute', 'adjustVolume']) {
   }
   assert.equal(acknowledged.at(-1), 1.0, 'Final acknowledged level must match released 100% position')
   assert.equal(serviceContext.error, '')
+
+  // Auto remains actionable after a previous reset removed the override but failed to restart.
+  assert.equal(pcm.resetPending(pcmDevice), true)
+  pcm.choose(pcmDevice, 'auto')
+  assert.equal(sent.at(-1).method, 'pcm.set')
+  assert.equal(sent.at(-1).params.mode, null)
+  reply(sent.at(-1), { outcome: 'applied' })
+  assert.equal(sent.at(-1).method, 'pcm.read')
+  reply(sent.at(-1), { overrides: {}, pendingResets: [] })
+  assert.equal(pcm.resetPending(pcmDevice), false)
 
   // Now saturate all 32 pending slots with other requests before dragging down to 25%.
   const fillers = []
@@ -441,6 +511,7 @@ for (const action of ['toggleOutputMute', 'toggleInputMute', 'adjustVolume']) {
   p.compactDevices = true
   p.outputDevicesExpanded = false
   p.inputDevicesExpanded = false
+  p.sink = speakers
   p.displayAudioSinks = [speakers]
   p.displayAudioSources = [internalMic]
   assert.equal(p.outputDevicesCollapsed, true)
@@ -456,6 +527,27 @@ for (const action of ['toggleOutputMute', 'toggleInputMute', 'adjustVolume']) {
   p.inputDevicesExpanded = true
   assert.equal(p.outputDevicesCollapsed, true)
   assert.equal(p.inputDevicesCollapsed, true)
+
+  // A single visible alternative still supports opening and selecting by keyboard.
+  p.outputDevicesExpanded = false
+  p.inputDevicesExpanded = false
+  p.displayAudioSinks = [headphones]
+  p.displayAudioSources = [usbMic]
+  const selections = []
+  p.setDefaultSink = node => selections.push(node)
+  p.setDefaultSource = node => selections.push(node)
+  for (const section of ['output', 'input']) {
+    assert.equal(p.sectionCount(section), 1)
+    p.focusSection = section
+    p.selectedIndex = 0
+    p.activateCursor()
+    assert.equal(p[section + 'DevicesCollapsed'], false)
+    assert.equal(p[section + 'DevicesExpanded'], true)
+    assert.equal(p.selectedIndex, 0)
+    p.activateCursor()
+    assert.equal(p[section + 'DevicesCollapsed'], true)
+  }
+  assert.deepEqual(selections, [headphones, usbMic])
 }
 
 {

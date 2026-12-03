@@ -155,6 +155,7 @@ pub async fn select(native: &Handle, storage: Option<&Storage>, params: Set) -> 
         let applied = async {
             native.metadata(batch.clone()).await?;
             routing::wait(native, |g| {
+                routing::endpoint(g, &params.identity, direction)?;
                 verify(
                     g,
                     &batch,

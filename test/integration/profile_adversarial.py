@@ -37,7 +37,9 @@ for mode in ['source-first', 'sink-first', 'loopback']:
         start([str(BINARY)]);until(lambda:(work/'omarchy-audio-control/backend.sock').exists())
         client=Client(work/'omarchy-audio-control/backend.sock');client.socket.settimeout(15)
         client.request('state.subscribe')
-        state=client.wait_state(lambda s:s.get('catalogReady') and len(s.get('ports',[]))==2)
+        expected_directions = ['output'] if mode == 'loopback' else ['input', 'output']
+        state=client.wait_state(lambda s:s.get('catalogReady') and
+            sorted(p['direction'] for p in s.get('ports', [])) == expected_directions)
         card=state['profiles'][0]['identity']
         if mode=='loopback':
             assert client.request('profile.set',dict(identity=card,profile='headset'))['outcome']=='applied'

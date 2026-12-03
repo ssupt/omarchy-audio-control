@@ -3,7 +3,9 @@ mod audio;
 mod automation;
 mod diagnostics;
 mod groups;
+mod master_mute;
 mod microphone;
+mod pcm;
 mod policy;
 mod routing;
 mod state;
@@ -14,7 +16,6 @@ use crate::storage::Storage;
 use crate::{PROTOCOL_VERSION, SERVICE_NAME};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::watch;
@@ -25,12 +26,6 @@ const MAX_OPERATIONS: u32 = 32;
 struct CatalogState {
     fingerprint: String,
     last_sequence: u64,
-}
-
-#[derive(Default)]
-struct MasterMutedStreams {
-    generation: String,
-    streams: BTreeSet<(u32, String)>,
 }
 
 /// Shared by all UI/CLI connections. Domain state and transaction ownership
@@ -48,7 +43,6 @@ pub struct Service {
     microphone: tokio::sync::Mutex<microphone::Session>,
     diagnostics: tokio::sync::Mutex<Option<diagnostics::Sample>>,
     catalog: std::sync::Mutex<CatalogState>,
-    master_muted_streams: std::sync::Mutex<MasterMutedStreams>,
 }
 
 #[derive(Deserialize)]
@@ -112,7 +106,6 @@ impl Service {
             microphone: tokio::sync::Mutex::new(microphone::Session::default()),
             diagnostics: tokio::sync::Mutex::new(None),
             catalog: std::sync::Mutex::new(CatalogState::default()),
-            master_muted_streams: std::sync::Mutex::new(MasterMutedStreams::default()),
         }))
     }
 
@@ -187,7 +180,8 @@ impl Service {
                         "store.read", "settings.set", "preferences.default", "preferences.profile",
                         "rules.set_app", "rules.delete_app", "devices.alias", "devices.flag", "devices.forget",
                         "scenes.save", "scenes.delete", "scene.apply", "scene.capture",
-                        "microphone.start", "microphone.stop", "diagnostics.refresh", "diagnostics.copy", "groups.create", "groups.update", "groups.delete", "policy.set", "port.set", "profile.set", "default.set", "default.compat", "route.set"
+                        "microphone.start", "microphone.stop", "diagnostics.refresh", "diagnostics.copy", "groups.create", "groups.update", "groups.delete", "policy.set", "port.set", "profile.set", "default.set", "default.compat", "route.set",
+                        "pcm.read", "pcm.probe", "pcm.set"
                     ],
                     "maxFrameBytes": MAX_FRAME_BYTES, "maxSnapshotBytes": MAX_SNAPSHOT_BYTES
                 }))
@@ -209,6 +203,7 @@ impl Service {
             "profile.set" => self.profile_request(request).await,
             "port.set" => self.port_request(request).await,
             "policy.set" => self.policy_request(request).await,
+            "pcm.read" | "pcm.probe" | "pcm.set" => self.pcm_request(request).await,
             "diagnostics.refresh" => self.refresh_diagnostics(request).await,
             "diagnostics.copy" => self.copy_diagnostics(request).await,
             "groups.create" | "groups.update" | "groups.delete" => {

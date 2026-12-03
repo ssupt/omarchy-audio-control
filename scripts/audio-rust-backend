@@ -125,27 +125,104 @@ unit_confirmed_stopped() {
   (( rc == 3 || rc == 4 ))
 }
 
+unit_enablement() {
+  local unit=$1 state rc=0
+  if ! manager_active; then
+    printf 'disabled\n'
+    return
+  fi
+  state=$(manager is-enabled "$unit" 2>/dev/null) || rc=$?
+  case $state in
+    enabled|enabled-runtime) ;;
+    disabled|static|indirect|not-found|masked|masked-runtime|generated|transient)
+      state=disabled ;;
+    "")
+      # Some systemd releases report a missing unit only on stderr.
+      [[ ! -e $UNIT_DIR/$unit && ( $rc == 1 || $rc == 4 ) ]] || return 1
+      state=disabled ;;
+    *) return 1 ;;
+  esac
+  printf '%s\n' "$state"
+}
+
+unit_activation() {
+  local unit=$1 enablement active=active rc=3
+  enablement=$(unit_enablement "$unit") || return 1
+  if manager_active; then
+    rc=0
+    manager is-active --quiet "$unit" 2>/dev/null || rc=$?
+  fi
+  case $rc in
+    0) ;;
+    3|4) active=inactive ;;
+    *) return 1 ;;
+  esac
+  printf '%s %s\n' "$enablement" "$active"
+}
+
+restore_unit_activation() {
+  local unit=$1 state=$2 start_action=${3:-start} enablement active
+  read -r enablement active <<<"$state"
+  case $enablement in
+    enabled) manager enable "$unit" || return 1 ;;
+    enabled-runtime) manager enable --runtime "$unit" || return 1 ;;
+  esac
+  if [[ $active == active ]]; then
+    manager "$start_action" "$unit"
+  fi
+}
+
 stop_unit_for_uninstall() {
-  local unit=$1 action=$2 rc=0 state=""
+  local unit=$1 action=$2 enablement
   if ! manager_active; then
     return 0
   fi
   if [[ $action == disable ]]; then
-    if manager disable --now "$unit" 2>/dev/null; then return 0; fi
+    manager disable --now "$unit" 2>/dev/null || unit_confirmed_stopped "$unit" || return 1
+    enablement=$(unit_enablement "$unit") || return 1
+    case $enablement in
+      enabled-runtime) manager disable --runtime "$unit" ;;
+      disabled) return 0 ;;
+      *) return 1 ;;
+    esac
   else
-    if manager stop "$unit" 2>/dev/null; then return 0; fi
+    manager stop "$unit" 2>/dev/null || unit_confirmed_stopped "$unit"
   fi
-  state=$(manager is-active "$unit" 2>/dev/null) || rc=$?
-  if (( rc == 3 || rc == 4 )); then
-    return 0
+}
+
+rollback_uninstall() {
+  local status=$1 restored=true unit
+  trap - EXIT HUP INT TERM
+  set +e
+  for unit in "$SOCKET" "$SERVICE"; do
+    if [[ -v uninstall_reactivated[$unit] ]]; then
+      stop_unit_for_uninstall "$unit" disable || restored=false
+    fi
+  done
+  for unit in "$SERVICE" "$SOCKET"; do
+    if [[ -v uninstall_replaced[$unit] ]]; then
+      cp -p -- "$uninstall_stage/$unit" "$uninstall_stage/restore" &&
+        mv -Tf -- "$uninstall_stage/restore" "$UNIT_DIR/$unit" || restored=false
+    fi
+  done
+  if [[ -v uninstall_touched[$SOCKET] || -v uninstall_touched[$SERVICE] ]]; then
+    if manager daemon-reload; then
+      for unit in "$SOCKET" "$SERVICE"; do
+        if [[ -v uninstall_touched[$unit] ]]; then
+          restore_unit_activation "$unit" "${uninstall_previous[$unit]}" || restored=false
+        fi
+      done
+    else
+      restored=false
+    fi
   fi
-  # Allow a missing-unit stub manager that succeeded on preflight daemon-reload
-  # and emitted no active state; real systemctl always prints a state on exit 0.
-  if [[ ! -e $UNIT_DIR/$unit ]] && (( rc == 0 )) && [[ -z $state ]]; then
-    return 0
+  if $restored; then
+    rm -rf -- "$uninstall_stage"
+    echo "Backend removal failed. The previous installation was restored." >&2
+  else
+    echo "Backend removal failed and rollback was incomplete. Backup: $uninstall_stage" >&2
   fi
-  echo "Cannot confirm $unit is stopped; preserving existing installation" >&2
-  exit 1
+  exit "$status"
 }
 
 # Installed files and the selected release form one upgrade transaction. Run on
@@ -154,19 +231,11 @@ rollback_install() {
   local status=$1 restored=true unit
   trap - EXIT HUP INT TERM
   set +e
-  if $daemon_touched && [[ -z $previous ]]; then
-    if ! $socket_was_enabled; then
-      if ! manager disable --now "$SOCKET" 2>/dev/null; then
-        if ! unit_confirmed_stopped "$SOCKET"; then
-          restored=false
-        fi
-      fi
-    fi
-    if [[ -f $release/previous-units/$SERVICE ]]; then
-      manager stop "$SERVICE" || restored=false
-    elif ! unit_confirmed_stopped "$SERVICE"; then
-      manager stop "$SERVICE" || restored=false
-    fi
+  if $socket_touched; then
+    stop_unit_for_uninstall "$SOCKET" disable || restored=false
+  fi
+  if $daemon_touched && ! unit_confirmed_stopped "$SERVICE"; then
+    stop_unit_for_uninstall "$SERVICE" stop || restored=false
   fi
   for unit in "$SERVICE" "$SOCKET"; do
     if [[ -f $release/previous-units/$unit ]]; then
@@ -188,7 +257,7 @@ rollback_install() {
       rm -f -- "$UNIT_STATE_DIR/$unit.installed.sha256" || restored=false
     fi
     if [[ -f $release/previous-units/$unit.created-original ]]; then
-      rm -f -- "$UNIT_STATE_DIR/$unit.original" || restored=false
+      rm -f -- "$UNIT_STATE_DIR/$unit.original" "$UNIT_STATE_DIR/$unit.original.activation" || restored=false
     fi
   done
   rm -rf -- "${link_dir:-}" || restored=false
@@ -204,11 +273,16 @@ rollback_install() {
   else
     rm -f -- "$LIBEXEC_DIR/current" || restored=false
   fi
-  if $daemon_touched || [[ -n $previous ]]; then
-    manager daemon-reload || restored=false
-  fi
-  if $was_active && { [[ -n $previous ]] || [[ -f $release/previous-units/$SERVICE ]]; }; then
-    manager restart "$SERVICE" || restored=false
+  if $daemon_touched; then
+    if manager daemon-reload; then
+      if $socket_touched; then
+        restore_unit_activation "$SOCKET" "$socket_activation" || restored=false
+      fi
+      # Installation only changes the service's running state.
+      restore_unit_activation "$SERVICE" "disabled ${service_activation##* }" restart || restored=false
+    else
+      restored=false
+    fi
   fi
   rm -rf -- "${unit_stage:-}" "${state_stage:-}"
   rmdir -- "$UNIT_STATE_DIR" 2>/dev/null || true
@@ -252,7 +326,7 @@ case $ACTION in
           echo "Refusing to replace a non-regular user unit" >&2; exit 1;
         }
       fi
-      for suffix in installed.sha256 original; do
+      for suffix in installed.sha256 original original.activation; do
         if [[ -e $UNIT_STATE_DIR/$unit.$suffix || -L $UNIT_STATE_DIR/$unit.$suffix ]]; then
           [[ -f $UNIT_STATE_DIR/$unit.$suffix && ! -L $UNIT_STATE_DIR/$unit.$suffix ]] || {
             echo "Refusing to use non-regular unit state file" >&2; exit 1;
@@ -276,14 +350,12 @@ case $ACTION in
     install -m 755 -- "$BINARY" "$release/omarchy-audio-service"
     touch "$release/.audio-control-release"
     previous=$(readlink -- "$LIBEXEC_DIR/current" || true)
-    was_active=false
-    socket_was_enabled=false
     daemon_touched=false
-    if { [[ -z $STAGE ]] || [[ -n ${AUDIO_BACKEND_STAGE_SYSTEMCTL:-} ]]; }; then
-      if manager is-active --quiet "$SERVICE"; then was_active=true; fi
-      if [[ -f $UNIT_DIR/$SOCKET ]] && manager is-enabled --quiet "$SOCKET" 2>/dev/null; then
-        socket_was_enabled=true
-      fi
+    socket_touched=false
+    if ! service_activation=$(unit_activation "$SERVICE") ||
+       ! socket_activation=$(unit_activation "$SOCKET"); then
+      echo "Could not read the systemd user unit state" >&2
+      exit 1
     fi
     mkdir -m 700 -- "$release/previous-units"
     unit_stage=$(mktemp -d "$UNIT_DIR/.audio-backend.XXXXXXXX")
@@ -308,6 +380,13 @@ case $ACTION in
           if [[ ! -e $UNIT_STATE_DIR/$unit.original ]]; then
             cp -p -- "$release/previous-units/$unit" "$state_stage/$unit.original"
             touch "$release/previous-units/$unit.created-original"
+            if manager_active; then
+              if [[ $unit == "$SERVICE" ]]; then activation=$service_activation
+              else activation=$socket_activation
+              fi
+              printf '%s\n' "$activation" >"$state_stage/$unit.original.activation"
+              chmod 600 -- "$state_stage/$unit.original.activation"
+            fi
           fi
         elif ! is_known_shipped_unit "$release/previous-units/$unit" "$unit"; then
           # Preserve user edits made on top of a legacy pre-unit-state install.
@@ -331,6 +410,9 @@ case $ACTION in
       if [[ -f $state_stage/$unit.original ]]; then
         mv -Tf -- "$state_stage/$unit.original" "$UNIT_STATE_DIR/$unit.original"
       fi
+      if [[ -f $state_stage/$unit.original.activation ]]; then
+        mv -Tf -- "$state_stage/$unit.original.activation" "$UNIT_STATE_DIR/$unit.original.activation"
+      fi
       if [[ -f $unit_stage/$unit ]]; then
         mv -Tf -- "$unit_stage/$unit" "$UNIT_DIR/$unit"
       fi
@@ -341,13 +423,12 @@ case $ACTION in
     mv -Tf -- "$link" "$LIBEXEC_DIR/current"
     rm -rf -- "$link_dir"
     link_dir=""
-    activated=false
     daemon_touched=true
-    if manager daemon-reload && manager enable --now "$SOCKET"; then
-      if ! $was_active || manager restart "$SERVICE"; then activated=true; fi
-    fi
-    if ! $activated; then
-      exit 1
+    manager daemon-reload
+    socket_touched=true
+    manager enable --now "$SOCKET"
+    if [[ $service_activation == *' active' ]]; then
+      manager restart "$SERVICE"
     fi
     trap - EXIT HUP INT TERM
     rm -rf -- "$unit_stage" "$state_stage"
@@ -373,45 +454,90 @@ case $ACTION in
       changed=true
       break
     done
-    if { $changed || [[ -f $UNIT_STATE_DIR/$SOCKET.installed.sha256 ]] || [[ -f $UNIT_STATE_DIR/$SERVICE.installed.sha256 ]]; } && manager_active; then
-      manager daemon-reload || {
-        echo "Cannot reach systemd user manager; preserving existing installation" >&2
-        exit 1
-      }
-    fi
-    if [[ -f $UNIT_STATE_DIR/$SOCKET.installed.sha256 ]] || $had_current; then
-      stop_unit_for_uninstall "$SOCKET" disable
-    fi
-    if [[ -f $UNIT_STATE_DIR/$SERVICE.installed.sha256 ]] || $had_current; then
-      stop_unit_for_uninstall "$SERVICE" stop
-    fi
-    restore_tmp=""
-    trap '[[ -n $restore_tmp ]] && rm -f -- "$restore_tmp"' EXIT
+    $changed || exit 0
+    manager daemon-reload || {
+      echo "Cannot reach the systemd user manager. The installation was retained." >&2
+      exit 1
+    }
+
+    declare -A uninstall_action=() uninstall_previous=() uninstall_original=()
+    declare -A uninstall_touched=() uninstall_replaced=() uninstall_reactivated=()
+    uninstall_stage_parent=$LIBEXEC_DIR
+    [[ ! -d $UNIT_DIR ]] || uninstall_stage_parent=$UNIT_DIR
+    uninstall_stage=$(mktemp -d "$uninstall_stage_parent/.audio-backend-uninstall.XXXXXXXX")
+    trap 'rm -rf -- "$uninstall_stage"' EXIT
     for unit in "$SERVICE" "$SOCKET"; do
+      # Stop previously installed units even after edits. Keep edited files and
+      # account for loaded units and enablement links after a file is removed.
+      if [[ -e $UNIT_DIR/$unit || -L $UNIT_DIR/$unit ]]; then
+        [[ -f $UNIT_DIR/$unit && ! -L $UNIT_DIR/$unit ]] || continue
+        present=true
+      else
+        present=false
+      fi
       if [[ -f $UNIT_STATE_DIR/$unit.installed.sha256 && ! -L $UNIT_STATE_DIR/$unit.installed.sha256 ]]; then
-        expected_sha=$(<"$UNIT_STATE_DIR/$unit.installed.sha256")
-        if [[ -f $UNIT_DIR/$unit && ! -L $UNIT_DIR/$unit ]]; then
+        if $present; then
+          expected_sha=$(<"$UNIT_STATE_DIR/$unit.installed.sha256")
           current_sha=$(file_sha256 "$UNIT_DIR/$unit")
-          if [[ $current_sha == "$expected_sha" ]]; then
-            changed=true
-            if [[ -f $UNIT_STATE_DIR/$unit.original && ! -L $UNIT_STATE_DIR/$unit.original ]]; then
-              restore_tmp=$(mktemp "$UNIT_DIR/.audio-backend-restore.XXXXXXXX")
-              cp -p -- "$UNIT_STATE_DIR/$unit.original" "$restore_tmp"
-              mv -Tf -- "$restore_tmp" "$UNIT_DIR/$unit"
-              restore_tmp=""
-            else
-              rm -f -- "$UNIT_DIR/$unit"
+          [[ $current_sha == "$expected_sha" ]] || present=false
+        fi
+      elif $had_current && [[ ! -d $UNIT_STATE_DIR ]]; then
+        ! $present || is_known_shipped_unit "$UNIT_DIR/$unit" "$unit" || continue
+      else
+        continue
+      fi
+      if $present; then
+        cp -p -- "$UNIT_DIR/$unit" "$uninstall_stage/$unit"
+        if [[ -f $UNIT_STATE_DIR/$unit.original && ! -L $UNIT_STATE_DIR/$unit.original ]]; then
+          cp -p -- "$UNIT_STATE_DIR/$unit.original" "$uninstall_stage/$unit.original"
+          if [[ -f $UNIT_STATE_DIR/$unit.original.activation && ! -L $UNIT_STATE_DIR/$unit.original.activation ]]; then
+            activation=$(<"$UNIT_STATE_DIR/$unit.original.activation")
+            if [[ ! $activation =~ ^(enabled|enabled-runtime|disabled)\ (active|inactive)$ ]]; then
+              echo "Invalid saved activation state for $unit" >&2
+              exit 1
             fi
+            uninstall_original[$unit]=$activation
           fi
         fi
-      elif $had_current && [[ ! -d $UNIT_STATE_DIR && -f $UNIT_DIR/$unit && ! -L $UNIT_DIR/$unit ]]; then
-        if is_known_shipped_unit "$UNIT_DIR/$unit" "$unit"; then
-          changed=true
-          rm -f -- "$UNIT_DIR/$unit"
-        fi
+      fi
+      if ! uninstall_previous[$unit]=$(unit_activation "$unit"); then
+        echo "Could not read the systemd user unit state for $unit" >&2
+        exit 1
+      fi
+      uninstall_action[$unit]=stop
+      if [[ $unit == "$SOCKET" || -v uninstall_original[$unit] ]]; then
+        uninstall_action[$unit]=disable
       fi
     done
-    trap - EXIT
+    trap 'rollback_uninstall "$?"' EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    for unit in "$SOCKET" "$SERVICE"; do
+      [[ -v uninstall_action[$unit] ]] || continue
+      uninstall_touched[$unit]=1
+      if ! stop_unit_for_uninstall "$unit" "${uninstall_action[$unit]}"; then
+        echo "Could not stop or disable $unit" >&2
+        exit 1
+      fi
+    done
+    for unit in "$SERVICE" "$SOCKET"; do
+      [[ -f $uninstall_stage/$unit ]] || continue
+      uninstall_replaced[$unit]=1
+      if [[ -f $uninstall_stage/$unit.original ]]; then
+        mv -Tf -- "$uninstall_stage/$unit.original" "$UNIT_DIR/$unit"
+      else
+        rm -f -- "$UNIT_DIR/$unit"
+      fi
+    done
+    manager daemon-reload
+    for unit in "$SOCKET" "$SERVICE"; do
+      [[ -v uninstall_original[$unit] ]] || continue
+      uninstall_reactivated[$unit]=1
+      restore_unit_activation "$unit" "${uninstall_original[$unit]}"
+    done
+    trap - EXIT HUP INT TERM
+    rm -rf -- "$uninstall_stage"
     if $had_current; then
       rm -f -- "$LIBEXEC_DIR/current"
     fi
@@ -424,9 +550,6 @@ case $ACTION in
       rm -rf -- "$release"
     done
     rmdir -- "$LIBEXEC_DIR/releases" "$LIBEXEC_DIR" 2>/dev/null || true
-    if $changed; then
-      manager daemon-reload
-    fi
     ;;
   status)
     [[ -z $STAGE && -z $BINARY ]] || exit 2

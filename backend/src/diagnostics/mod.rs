@@ -74,7 +74,7 @@ pub async fn collect(native: &native::Handle) -> Result<Value> {
     if !graph
         .nodes
         .values()
-        .any(|n| n.name == input && routing::endpoint_direction(n) == Some(Direction::Recording))
+        .any(|n| n.name == input && routing::endpoint_available(&graph, n, Direction::Recording))
     {
         input.clear();
     }

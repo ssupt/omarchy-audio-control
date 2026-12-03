@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Install/upgrade/remove a complete release without touching user services."""
+import json
 import os
 import pathlib
 import shutil
@@ -10,18 +11,58 @@ import tempfile
 root = pathlib.Path(__file__).resolve().parents[2]
 binary = pathlib.Path(sys.argv[1]).resolve()
 installer = root / 'scripts/audio-rust-backend'
+service_name = 'omarchy-audio-control.service'
+socket_name = 'omarchy-audio-control.socket'
+
+
+def activation(env):
+    state = pathlib.Path(env['AUDIO_STAGE_LOG']).with_suffix('.activation')
+    return json.loads(state.read_text()) if state.exists() else {}
+
+
+def set_activation(env, unit, **state):
+    previous = activation(env)
+    previous.setdefault(unit, {}).update(state)
+    pathlib.Path(env['AUDIO_STAGE_LOG']).with_suffix('.activation').write_text(json.dumps(previous))
+
+
 with tempfile.TemporaryDirectory(prefix='audio-packaging-') as temporary:
     stage = pathlib.Path(temporary) / 'home with spaces'
     manager = pathlib.Path(temporary)/'manager'
     manager.write_text('''#!/usr/bin/env python3
-import os, pathlib, sys
-log=pathlib.Path(os.environ['AUDIO_STAGE_LOG'])
-with log.open('a') as stream: stream.write(' '.join(sys.argv[1:])+'\\n')
-if sys.argv[1]=='is-active': raise SystemExit(0 if os.environ.get('AUDIO_STAGE_ACTIVE')=='1' else 3)
-marker=log.with_suffix('.failed')
-if sys.argv[1]=='restart' and os.environ.get('AUDIO_STAGE_FAIL_RESTART')=='1' and not marker.exists():
-    marker.touch()
-    raise SystemExit(1)
+import json, os, pathlib, sys
+log = pathlib.Path(os.environ['AUDIO_STAGE_LOG'])
+with log.open('a') as stream:
+    stream.write(' '.join(sys.argv[1:])+'\\n')
+command, *options = sys.argv[1:]
+if command == 'daemon-reload':
+    raise SystemExit(0)
+state_path = log.with_suffix('.activation')
+state = json.loads(state_path.read_text()) if state_path.exists() else {}
+current = state.setdefault(options[-1], {})
+if command == 'is-active':
+    raise SystemExit(0 if current.get('active') else 3)
+if command == 'is-enabled':
+    if current.get('enabled'):
+        print('enabled')
+    elif current.get('runtime'):
+        print('enabled-runtime')
+    else:
+        print('disabled')
+        raise SystemExit(1)
+    raise SystemExit(0)
+for failed_command in ('restart', 'start'):
+    marker = log.with_suffix('.failed-' + failed_command)
+    if command == failed_command and os.environ.get('AUDIO_STAGE_FAIL_' + command.upper()) == '1' and not marker.exists():
+        marker.touch()
+        raise SystemExit(1)
+if command in ('disable', 'enable'):
+    current['runtime' if '--runtime' in options else 'enabled'] = command == 'enable'
+    if '--now' in options:
+        current['active'] = command == 'enable'
+elif command in ('start', 'restart', 'stop'):
+    current['active'] = command != 'stop'
+state_path.write_text(json.dumps(state))
 ''')
     manager.chmod(0o755)
     env=dict(os.environ,AUDIO_BACKEND_STAGE_SYSTEMCTL=str(manager),AUDIO_STAGE_LOG=temporary+'/manager.log')
@@ -35,7 +76,7 @@ if sys.argv[1]=='restart' and os.environ.get('AUDIO_STAGE_FAIL_RESTART')=='1' an
     assert (first/'omarchy-audio-service').stat().st_mode & 0o777 == 0o755
     config = stage / '.config/omarchy/audio-control.json'
     config.write_text('{"version":1,"outputOverdrive":false}')
-    env['AUDIO_STAGE_ACTIVE']='1'
+    set_activation(env, service_name, active=True)
     run('install','--binary',str(binary))
     second = (libexec/'current').resolve()
     assert second != first and first.exists(), 'Upgrade did not retain the previous release'
@@ -101,37 +142,67 @@ os.execv(os.environ['AUDIO_STAGE_REAL_MV'], ['mv', *sys.argv[1:]])
     custom_service.write_text(custom_contents)
     custom_service.chmod(0o600)
     env.pop('AUDIO_STAGE_FAIL_RESTART', None)
-    env.pop('AUDIO_STAGE_ACTIVE', None)
+    env['AUDIO_STAGE_LOG'] = temporary + '/custom-manager.log'
+    custom_socket = systemd_dir / socket_name
+    custom_socket_contents = '[Socket]\nListenStream=%t/custom-audio.sock\n[Install]\nWantedBy=default.target\n'
+    custom_socket.write_text(custom_socket_contents)
+    set_activation(env, service_name, active=True, enabled=False)
+    set_activation(env, socket_name, active=False, runtime=True)
     def run_custom(action, *args):
         return subprocess.run([str(installer), action, '--stage', str(custom_stage), *args],
                               check=True, capture_output=True, text=True, env=env)
     # Uninstalling before any installation must never touch an unowned user unit.
     run_custom('uninstall')
     assert custom_service.read_text() == custom_contents
+    assert activation(env)[service_name]['active']
+    assert activation(env)[socket_name]['runtime']
     run_custom('install', '--binary', str(binary))
     assert (omarchy_dir.stat().st_mode & 0o777) == 0o700, 'Installer widened ~/.config/omarchy permissions'
     assert (systemd_dir.stat().st_mode & 0o777) == 0o700, 'Installer widened ~/.config/systemd/user permissions'
     assert custom_service.read_text() != custom_contents
-    env['AUDIO_STAGE_ACTIVE'] = '1'
+    set_activation(env, service_name, active=False)
     run_custom('install', '--binary', str(binary))
     assert (omarchy_dir.stat().st_mode & 0o777) == 0o700
     assert (systemd_dir.stat().st_mode & 0o777) == 0o700
+    # Fail while starting the original active unit and retry after rollback.
+    custom_libexec = custom_stage / '.local/libexec/omarchy-audio-control'
+    current = (custom_libexec / 'current').resolve()
+    installed_service, installed_socket = custom_service.read_bytes(), custom_socket.read_bytes()
+    env['AUDIO_STAGE_FAIL_START'] = '1'
+    try:
+        run_custom('uninstall')
+        raise AssertionError('A failed start of the original service reported success')
+    except subprocess.CalledProcessError:
+        pass
+    assert (custom_libexec / 'current').resolve() == current
+    assert custom_service.read_bytes() == installed_service and custom_socket.read_bytes() == installed_socket
+    assert not activation(env)[service_name]['active']
+    assert activation(env)[socket_name]['enabled'] and activation(env)[socket_name]['active']
+    env.pop('AUDIO_STAGE_FAIL_START')
     run_custom('uninstall')
     assert not (custom_stage / '.local/libexec/omarchy-audio-control').exists()
     assert custom_service.read_text() == custom_contents, 'Uninstall did not restore pre-existing custom service unit'
     assert (custom_service.stat().st_mode & 0o777) == 0o600
-    assert not (systemd_dir / 'omarchy-audio-control.socket').exists()
+    assert custom_socket.read_text() == custom_socket_contents
+    assert activation(env)[service_name] == {'active': True, 'enabled': False}
+    assert activation(env)[socket_name] == {'active': False, 'enabled': False, 'runtime': True}
 
     # Later user edits to an installed unit must be retained across upgrades and uninstall.
-    env.pop('AUDIO_STAGE_ACTIVE', None)
     run_custom('install', '--binary', str(binary))
     edited_contents = custom_service.read_text() + '\n# Later user edit\n'
     custom_service.write_text(edited_contents)
-    env['AUDIO_STAGE_ACTIVE'] = '1'
+    edited_socket_contents = custom_socket.read_text() + '\n# Later socket edit\n'
+    custom_socket.write_text(edited_socket_contents)
     run_custom('install', '--binary', str(binary))
     assert custom_service.read_text() == edited_contents, 'Upgrade overwrote user edits to installed unit'
+    start_index = len(pathlib.Path(env['AUDIO_STAGE_LOG']).read_text().splitlines())
     run_custom('uninstall')
     assert custom_service.read_text() == edited_contents, 'Uninstall overwrote later user edits'
+    assert custom_socket.read_text() == edited_socket_contents, 'Uninstall overwrote later socket edits'
+    assert not activation(env)[service_name]['active']
+    assert not activation(env)[socket_name]['enabled'] and not activation(env)[socket_name]['active']
+    assert not any(line.startswith(('enable ', 'start ', 'restart ')) for line in
+                   pathlib.Path(env['AUDIO_STAGE_LOG']).read_text().splitlines()[start_index:])
 
     # Rollback on a fresh install over a pre-existing active custom service must restore and restart it.
     rollback_stage = pathlib.Path(temporary) / 'active-custom'
@@ -140,8 +211,8 @@ os.execv(os.environ['AUDIO_STAGE_REAL_MV'], ['mv', *sys.argv[1:]])
     rollback_service = rollback_systemd / 'omarchy-audio-control.service'
     rollback_service.write_text(custom_contents)
     rollback_log = pathlib.Path(temporary) / 'rollback-manager.log'
-    rollback_env = dict(env, AUDIO_STAGE_LOG=str(rollback_log), AUDIO_STAGE_ACTIVE='1',
-                        AUDIO_STAGE_FAIL_RESTART='1')
+    rollback_env = dict(env, AUDIO_STAGE_LOG=str(rollback_log), AUDIO_STAGE_FAIL_RESTART='1')
+    set_activation(rollback_env, service_name, active=True)
     try:
         subprocess.run([str(installer), 'install', '--stage', str(rollback_stage) + '///',
                         '--binary', str(binary)], check=True, capture_output=True, text=True, env=rollback_env)
@@ -181,8 +252,13 @@ os.execv(os.environ['AUDIO_STAGE_REAL_MV'], ['mv', *sys.argv[1:]])
     strict_manager = pathlib.Path(temporary) / 'strict-manager'
     strict_manager.write_text('''#!/usr/bin/env python3
 import pathlib, sys
-if sys.argv[1] == 'disable' and not (pathlib.Path(sys.argv[-1]).is_absolute()):
+if sys.argv[1] == 'disable' and not pathlib.Path(sys.argv[-1]).is_absolute():
     raise SystemExit(1)
+if sys.argv[1] == 'is-enabled':
+    print('disabled')
+    raise SystemExit(1)
+if sys.argv[1] == 'is-active':
+    raise SystemExit(3)
 ''')
     strict_manager.chmod(0o755)
     strict_env = dict(env, AUDIO_BACKEND_STAGE_SYSTEMCTL=str(strict_manager))
@@ -263,7 +339,10 @@ raise SystemExit(1)
 import os, pathlib, sys
 with pathlib.Path(os.environ['AUDIO_STAGE_LOG']).open('a') as stream:
     stream.write(' '.join(sys.argv[1:]) + '\\n')
-if sys.argv[1] in ('is-active', 'is-enabled'):
+if sys.argv[1] == 'is-enabled':
+    print('not-found')
+    raise SystemExit(1)
+if sys.argv[1] == 'is-active':
     raise SystemExit(3)
 if sys.argv[1] in ('disable', 'stop'):
     raise SystemExit(1)

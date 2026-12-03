@@ -63,4 +63,27 @@ for (const owner of observers) owner.notificationsAvailable = false
 update(['Firefox', 'Zoom', 'Discord'])
 assert.equal(notifications.length, 5, 'A missing notify-send must stay silent')
 
-console.log('PASS: one shared capture sender, rapid changes, restart and notification preference')
+for (const owner of observers) owner.notificationsAvailable = true
+update([])
+const monitors = [
+  { 'stream.monitor': 'true' }, { 'stream.monitor': '1' }, { 'media.category': 'Monitor' },
+  { 'stream.capture.sink': 'true' }, { 'stream.capture.sink': '1' }
+].map((properties, index) => ({
+  name: `Desktop meter ${index}`, isStream: true, isSink: false, ready: true, audio: {}, properties
+}))
+const microphone = {
+  name: 'Microphone app', isStream: true, isSink: false, ready: true, audio: {},
+  properties: { 'application.name': 'Microphone app', 'stream.monitor': 'false', 'stream.capture.sink': '0' }
+}
+function microphoneLabels(nodes) {
+  const { recordingStreams } = Model.classifyAudioNodes(nodes)
+  return Model.uniqueRecordingStreamLabels(Model.microphoneRecordingStreams(recordingStreams))
+}
+assert.deepEqual(microphoneLabels(monitors), [], 'Desktop meters must stay out of the microphone badge')
+update(microphoneLabels(monitors))
+assert.equal(notifications.length, 5, 'Desktop meters must stay silent')
+update(microphoneLabels([...monitors, microphone]))
+assert.equal(notifications.length, 6, 'Starting microphone capture alongside a meter must notify')
+assert.equal(notifications[5].at(-1), 'Microphone app is now using the microphone.')
+
+console.log('PASS: one shared capture sender, rapid changes, restart, notification preference and desktop monitors')

@@ -28,6 +28,12 @@ Item {
     id: policy
     onSettled: root.clampCursor()
   }
+  AudioPcmController {
+    id: pcm
+    service: root.service
+    active: window.visible && root.activeTab === 0
+    onDevicesChanged: root.clampCursor()
+  }
   AudioRulesController {
     service: root.service
     id: rulesStore
@@ -101,7 +107,7 @@ Item {
   readonly property bool diagnosticsMutationBusy: diagnostics.speakerTesting
     || diagnostics.recovering
   readonly property bool graphMutationBusy: !service || !service.ready || service.transactionBusy || sceneController.busy
-    || profileSetPending || portSetPending || microphoneTest.busy || policy.busy
+    || profileSetPending || portSetPending || microphoneTest.busy || policy.busy || pcm.busy
   readonly property bool sceneMutationBusy: graphMutationBusy
     || sceneWritePending
     || diagnosticsMutationBusy
@@ -151,6 +157,7 @@ Item {
   readonly property bool outputOverdrive: !!service && !!service.stores.settings && service.stores.settings.outputOverdrive === true
   readonly property bool captureNotifications: !service || !service.stores.settings || service.stores.settings.captureNotifications !== false
   readonly property bool compactDevices: !!service && !!service.stores.settings && service.stores.settings.compactDevices === true
+  readonly property bool wheelAdjustsSliders: !!service && !!service.stores.settings && service.stores.settings.wheelAdjustsSliders === true
 
   readonly property color foreground: Commons.Color.foreground
   readonly property color background: Commons.Color.background
@@ -166,18 +173,24 @@ Item {
     label: "Compact device lists",
     description: "Show only the current output and microphone in the quick mixer; select one to choose another device."
   })
+  readonly property var wheelAdjustsSlidersDefinition: ({
+    key: "wheelAdjustsSliders",
+    label: "Adjust sliders with the scroll wheel",
+    description: "Turn this off to scroll the mixer when the pointer is over a slider."
+  })
   readonly property var availablePolicyCore: policy.availableCore
   readonly property var availablePolicyVolumes: policy.availableVolumes
   readonly property var availablePolicyExperimental: policy.availableExperimental
   readonly property var bluetoothCards: Model.audioCardsByBluetooth(audioCards, true)
   readonly property var deviceCards: Model.audioCardsByBluetooth(audioCards, false)
   readonly property var pipewireNodes: Pipewire.nodes ? Pipewire.nodes.values : []
-  readonly property var defaultOutputDevice: Pipewire.defaultAudioSink
-  readonly property var outputDevice: Model.outputVolumeNode(pipewireNodes, defaultOutputDevice,
-    service && service.ready ? service.outputs : null)
+  readonly property var outputState: service && service.ready ? service.outputs : null
+  readonly property var defaultOutputDevice: Model.outputDefaultNode(pipewireNodes, Pipewire.defaultAudioSink, outputState)
+  readonly property var outputDevice: Model.outputVolumeNode(pipewireNodes, defaultOutputDevice, outputState)
 
   readonly property var rawInputDevice: Pipewire.defaultAudioSource
-  readonly property var inputDevice: usableInputNode(rawInputDevice)
+  readonly property var inputLoopbacks: service && service.ready ? service.inputLoopbacks : null
+  readonly property var inputDevice: Model.usableInputNode(rawInputDevice, inputLoopbacks)
     && mutableAudioNode(rawInputDevice) ? rawInputDevice : null
   readonly property bool inputDeviceMuted: audioNodeMuted(inputDevice, true)
   readonly property bool outputBalanceAvailable: balanceAvailable(outputDevice)
@@ -185,13 +198,15 @@ Item {
   readonly property int audioPortStartIndex: 1
   readonly property int deviceProfileStartIndex: audioPortStartIndex + audioPorts.length
   readonly property int compactDevicesIndex: deviceProfileStartIndex + deviceCards.length
-  readonly property int balanceStartIndex: compactDevicesIndex + 1
+  readonly property int wheelAdjustsSlidersIndex: compactDevicesIndex + 1
+  readonly property int balanceStartIndex: wheelAdjustsSlidersIndex + 1
   readonly property int outputBalanceIndex: outputBalanceAvailable ? balanceStartIndex : -1
   readonly property int inputBalanceIndex: inputBalanceAvailable
     ? balanceStartIndex + (outputBalanceAvailable ? 1 : 0) : -1
   readonly property int deviceItemCount: balanceStartIndex
     + (outputBalanceAvailable ? 1 : 0) + (inputBalanceAvailable ? 1 : 0)
   readonly property int microphoneTestIndex: inputDevice ? deviceItemCount : -1
+  readonly property int pcmStartIndex: deviceItemCount + (inputDevice ? 1 : 0)
   readonly property int policyExperimentalStartIndex: availablePolicyCore.length
   readonly property int captureNotificationIndex: policyExperimentalStartIndex
     + availablePolicyExperimental.length
@@ -212,7 +227,7 @@ Item {
       : (activeTab === 3
         ? 1 + audioScenes.length
         : (activeTab === 0
-          ? deviceItemCount + (inputDevice ? 1 : 0)
+          ? pcmStartIndex + pcm.devices.length
           : (activeTab === 1 ? 2 + bluetoothCards.length : policyItemCount))))
   readonly property bool audioMutationBusy: graphMutationBusy || diagnosticsMutationBusy
   onAudioMutationBusyChanged: if (!audioMutationBusy) enforceOutputVolumeLimit()
@@ -328,18 +343,6 @@ Item {
     }
   }
 
-  function usableInputNode(node) {
-    try {
-      return !!node && node.ready === true && !!node.audio
-        && node.isStream !== true && node.isSink !== true
-        && Model.nodeName(node) !== "" && Model.isAudioSource(node)
-        && !Model.isMonitorSource(node)
-        && !Model.isInternalAudioNode(Model.nodeName(node), Model.nodeProps(node))
-    } catch (_error) {
-      return false
-    }
-  }
-
   function audioNodeMuted(node, fallback) {
     if (!mutableAudioNode(node)) return fallback === true
     try { return node.audio.muted === true } catch (_error) { return fallback === true }
@@ -428,7 +431,7 @@ Item {
   function setAudioControlSetting(key, value) {
     if (!audioControlSettingsWritable || audioControlWritePending
         || (key !== "outputOverdrive" && key !== "captureNotifications"
-          && key !== "compactDevices")) return
+          && key !== "compactDevices" && key !== "wheelAdjustsSliders")) return
     if (!service || !service.ready) return
     audioControlWritePending = true
     settingsSaveError = ""
@@ -570,7 +573,7 @@ Item {
     if (newDeviceDropdown) newDeviceDropdown.close()
     if (outputGroupCreateRow) outputGroupCreateRow.closeMemberMenu()
     var repeaters = [deviceProfileRepeater, bluetoothProfileRepeater,
-      audioPortRepeater, outputGroupRepeater, routingRuleRepeater]
+      audioPortRepeater, outputGroupRepeater, routingRuleRepeater, pcmRepeater]
     for (var r = 0; r < repeaters.length; r++) {
       var repeater = repeaters[r]
       if (!repeater) continue
@@ -669,6 +672,10 @@ Item {
       setCompactDevices(!compactDevices)
       return
     }
+    if (activeTab === 0 && selectedIndex === wheelAdjustsSlidersIndex) {
+      setAudioControlSetting("wheelAdjustsSliders", !wheelAdjustsSliders)
+      return
+    }
     if (activeTab === 0
         && (selectedIndex === outputBalanceIndex || selectedIndex === inputBalanceIndex)) {
       var balanceNode = selectedIndex === outputBalanceIndex ? outputDevice : inputDevice
@@ -685,6 +692,11 @@ Item {
       if (profileSetPending || portSetPending || sceneController.busy
           || policy.writing || diagnosticsMutationBusy) return
       microphoneTest.activate()
+      return
+    }
+    if (activeTab === 0 && selectedIndex >= pcmStartIndex) {
+      var pcmRow = pcmRepeater.itemAt(selectedIndex - pcmStartIndex)
+      if (pcmRow) pcmRow.togglePortMenu()
       return
     }
     if (activeTab === 1 && selectedIndex === 0) {
@@ -1580,6 +1592,7 @@ Item {
                       readonly property int rowIndex: root.policyVolumeStartIndex + index
                       width: parent.width
                       definition: modelData
+                      wheelAdjustsSliders: root.wheelAdjustsSliders
                       value: Number(Model.mapValue(root.policySettings, modelData.key, 0))
                       enabled: root.policySettingsLoaded && !policy.busy
                         && !root.policyMutationBlocked
@@ -1795,6 +1808,7 @@ Item {
                     keyboardControl: root.routingControl
                     memberVolumeBusy: root.audioMutationBusy || root.routingMutation
                     volumeMaximum: root.outputOverdrive ? 1.5 : 1.0
+                    wheelAdjustsSliders: root.wheelAdjustsSliders
                     hasCursor: root.cursorActive && root.activeTab === 4
                       && root.selectedIndex === root.outputGroupStartIndex
                         + outputGroupDelegate.index
@@ -1902,6 +1916,7 @@ Item {
 
                     AudioDropdown {
                       id: newAppDropdown
+                      triggerLabel: "Choose an application"
                       width: parent.width - newAppLabels.width - parent.spacing
                       showLabel: false
                       popupDirection: "down"
@@ -1988,6 +2003,7 @@ Item {
 
                     AudioDropdown {
                       id: newDeviceDropdown
+                      triggerLabel: "Choose a device"
                       width: parent.width - newDeviceLabels.width - parent.spacing
                       showLabel: false
                       popupDirection: "down"
@@ -2284,7 +2300,7 @@ Item {
                   spacing: Style.space(8)
 
                   PanelSectionHeader {
-                    text: "QUICK MIXER"
+                    text: "MIXER CONTROLS"
                     foreground: root.foreground
                     fontFamily: root.fontFamily
                   }
@@ -2305,6 +2321,24 @@ Item {
                       root.ensureCursorVisible(compactDevicesRow)
                     onHovered: root.setCursor(root.compactDevicesIndex)
                     onActivated: root.setCompactDevices(!root.compactDevices)
+                  }
+
+                  AudioPolicyToggleRow {
+                    id: wheelAdjustsSlidersRow
+                    width: parent.width
+                    definition: root.wheelAdjustsSlidersDefinition
+                    checked: root.wheelAdjustsSliders
+                    enabled: root.audioControlSettingsWritable
+                      && !root.audioControlWritePending
+                    hasCursor: root.cursorActive && root.activeTab === 0
+                      && root.selectedIndex === root.wheelAdjustsSlidersIndex
+                    foreground: root.foreground
+                    fill: root.hoverFill
+                    fontFamily: root.fontFamily
+                    onHasCursorChanged: if (hasCursor)
+                      root.ensureCursorVisible(wheelAdjustsSlidersRow)
+                    onHovered: root.setCursor(root.wheelAdjustsSlidersIndex)
+                    onActivated: root.setAudioControlSetting("wheelAdjustsSliders", !root.wheelAdjustsSliders)
                   }
                 }
 
@@ -2328,6 +2362,7 @@ Item {
 
                   AudioBalanceRow {
                     id: outputBalanceRow
+                    wheelAdjustsSliders: root.wheelAdjustsSliders
                     visible: root.outputBalanceAvailable
                     node: root.outputDevice
                     label: "Output"
@@ -2347,6 +2382,7 @@ Item {
 
                   AudioBalanceRow {
                     id: inputBalanceRow
+                    wheelAdjustsSliders: root.wheelAdjustsSliders
                     visible: root.inputBalanceAvailable
                     node: root.inputDevice
                     label: "Input"
@@ -2404,6 +2440,75 @@ Item {
                     onPrimaryActivated: microphoneTest.activate()
                     onDiscarded: microphoneTest.discard()
                   }
+                }
+
+                PanelSeparator {
+                  visible: root.activeTab === 0 && pcm.devices.length > 0
+                  foreground: root.foreground
+                }
+
+                Column {
+                  visible: root.activeTab === 0 && pcm.devices.length > 0
+                  width: parent.width
+                  spacing: Style.space(8)
+
+                  PanelSectionHeader {
+                    text: "HARDWARE PCM FORMAT"
+                    foreground: root.foreground
+                    fontFamily: root.fontFamily
+                  }
+
+                  Text {
+                    textFormat: Text.PlainText
+                    width: parent.width
+                    text: "Select Auto to use WirePlumber’s defaults. Changing a format restarts WirePlumber and may briefly interrupt audio."
+                    color: Qt.darker(root.foreground, 1.35)
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                    wrapMode: Text.WordWrap
+                  }
+
+                  Repeater {
+                    id: pcmRepeater
+                    model: (root.visitedTabs & 1) ? pcm.devices : []
+
+                    AudioPortRow {
+                      id: pcmRow
+                      required property var modelData
+                      required property int index
+                      readonly property var mode: pcm.modeFor(modelData)
+                      readonly property bool resetPending: pcm.resetPending(modelData)
+                      width: parent.width
+                      port: ({label: modelData.label, activePort: pcm.modeKey(mode), ports: pcm.options(modelData)})
+                      detail: resetPending ? "Auto reset pending" : !modelData.identity ? "Disconnected"
+                        : (modelData.direction === "input" ? "Input PCM format" : "Output PCM format")
+                      canReset: mode !== null || resetPending
+                      resetLabel: resetPending ? "Retry" : "Reset"
+                      rowIndex: root.pcmStartIndex + index
+                      menuEnabled: !root.audioMutationBusy && !pcm.loading
+                      foreground: root.foreground
+                      fill: root.hoverFill
+                      fontFamily: root.fontFamily
+                      hasCursor: root.cursorActive && root.activeTab === 0
+                        && root.selectedIndex === rowIndex
+                      onHasCursorChanged: if (hasCursor) root.ensureCursorVisible(pcmRow)
+                      onCursorRequested: root.setCursor(rowIndex)
+                      onMenuToggled: function(open) { root.updateProfileMenu(open) }
+                      onPortSelected: function(value) { pcm.choose(modelData, value) }
+                      onResetRequested: pcm.choose(modelData, "auto")
+                    }
+                  }
+                }
+
+                Text {
+                  textFormat: Text.PlainText
+                  visible: root.activeTab === 0 && pcm.status !== ""
+                  width: parent.width
+                  text: pcm.status
+                  color: pcm.statusIsError ? root.urgent : root.foreground
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.bodySmall
+                  wrapMode: Text.WordWrap
                 }
 
                 Text {
