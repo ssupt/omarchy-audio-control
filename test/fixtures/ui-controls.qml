@@ -233,6 +233,20 @@ Item {
         pointer.mouseMove(root.slider, root.sliderX(.8), root.slider.height / 2)
         if (!root.check(!root.slider.dragging && root.sliderMoves === moves,
             "hidden slider retained its drag after release outside the control")) return
+        var touchStart = root.sliderX(.25)
+        var touchEnd = root.sliderX(.75)
+        var touchSeq = pointer.touchEvent(root.slider)
+        touchSeq.press(0, root.slider, touchStart, root.slider.height / 2)
+        touchSeq.commit()
+        touchSeq.move(0, root.slider, touchEnd, root.slider.height / 2)
+        touchSeq.commit()
+        touchSeq.release(0, root.slider, touchEnd, root.slider.height / 2)
+        touchSeq.commit()
+        if (!root.check(!root.slider.dragging && Math.abs(root.lastMoved - .75) < .01
+            && Math.abs(root.lastReleased - root.lastMoved) < .001
+            && pointerScroll.contentY === 0, "touch drag did not update the slider: "
+            + JSON.stringify({dragging: root.slider.dragging, moved: root.lastMoved,
+              released: root.lastReleased, contentY: pointerScroll.contentY}))) return
         pointerWindow.hide()
         root.panel.close()
         if (!root.check(root.panel.displayAudioStreams.length > 0,

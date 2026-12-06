@@ -189,7 +189,11 @@ Item {
     }
     onPositionChanged: function(mouse) {
       if (!root.dragging) return
-      if (!(mouse.buttons & Qt.LeftButton)) { root.cancelDrag(); return }
+      if (!pointer.pressed
+          || (mouse.source === Qt.MouseEventNotSynthesized && !(mouse.buttons & Qt.LeftButton))) {
+        root.cancelDrag()
+        return
+      }
       root.liveValue = valueFromX(mouse.x)
       root.moved(root.liveValue)
     }
