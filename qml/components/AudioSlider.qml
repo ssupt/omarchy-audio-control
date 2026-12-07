@@ -61,6 +61,7 @@ Item {
   }
 
   function cancelDrag() {
+    pointer.touchDrag = false
     dragging = false
     liveValue = value
   }
@@ -171,6 +172,7 @@ Item {
     cursorShape: Qt.PointingHandCursor
     acceptedButtons: Qt.LeftButton | Qt.RightButton
     preventStealing: true
+    property bool touchDrag: false
 
     function valueFromX(x) {
       if (track.width <= 0) return root.minimum
@@ -183,14 +185,24 @@ Item {
 
     onPressed: function(mouse) {
       if (mouse.button !== Qt.LeftButton) return
+      touchDrag = mouse.source !== Qt.MouseEventNotSynthesized
       root.dragging = true
       root.liveValue = valueFromX(mouse.x)
       root.moved(root.liveValue)
     }
     onPositionChanged: function(mouse) {
       if (!root.dragging) return
-      if (!pointer.pressed
-          || (mouse.source === Qt.MouseEventNotSynthesized && !(mouse.buttons & Qt.LeftButton))) {
+      if (!pointer.pressed) {
+        touchDrag = false
+        root.cancelDrag()
+        return
+      }
+      if (mouse.source === Qt.MouseEventNotSynthesized && !(mouse.buttons & Qt.LeftButton)) {
+        // Compositors refocus the pointer surface on touch-down, delivering a
+        // non-synthesized hover move with no buttons pressed while the touch
+        // press still owns the drag. Ignore those hover moves instead of
+        // canceling the active touch drag.
+        if (touchDrag) return
         root.cancelDrag()
         return
       }
@@ -199,11 +211,15 @@ Item {
     }
     onReleased: function(mouse) {
       if (mouse.button !== Qt.LeftButton || !root.dragging) return
+      touchDrag = false
       root.dragging = false
       root.released(root.liveValue)
       root.liveValue = root.value
     }
-    onCanceled: root.cancelDrag()
+    onCanceled: {
+      touchDrag = false
+      root.cancelDrag()
+    }
     onClicked: function(mouse) {
       if (mouse.button === Qt.RightButton) root.rightClicked()
     }

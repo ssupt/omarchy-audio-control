@@ -234,10 +234,14 @@ Item {
         if (!root.check(!root.slider.dragging && root.sliderMoves === moves,
             "hidden slider retained its drag after release outside the control")) return
         var touchStart = root.sliderX(.25)
+        var touchMid = root.sliderX(.5)
         var touchEnd = root.sliderX(.75)
         var touchSeq = pointer.touchEvent(root.slider)
         touchSeq.press(0, root.slider, touchStart, root.slider.height / 2)
         touchSeq.commit()
+        // Compositors refocus the pointer on touch-down, sending an unpressed
+        // hover move while the touch drag is active; it must not cancel the drag.
+        pointer.mouseMove(root.slider, touchMid, root.slider.height / 2)
         touchSeq.move(0, root.slider, touchEnd, root.slider.height / 2)
         touchSeq.commit()
         touchSeq.release(0, root.slider, touchEnd, root.slider.height / 2)
