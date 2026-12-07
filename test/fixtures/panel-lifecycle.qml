@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Window
 import QtTest as Test
 import Quickshell
+import qs.Commons
 
 ShellRoot {
   id: root
@@ -79,6 +80,36 @@ ShellRoot {
       if (next.contentItem) pending.push(next.contentItem)
     }
     return found
+  }
+  function checkCornerStyle(menu, search) {
+    var outputGroup = create("qml/routing/AudioOutputGroupCreateRow.qml", {
+      groupName: "", selectedMembers: [], options: [], busy: false
+    })
+    var device = create("qml/devices/AudioDevicePrefRow.qml", {
+      deviceName: "test-device", title: "Test device", favorite: false, hidden: false,
+      editingAlias: false, aliasValue: "", busy: false
+    })
+    if (!outputGroup || !device) return false
+    var nameField = descendants(outputGroup).find(item => item.placeholderText === "Group name")
+    var aliasField = descendants(device).find(item => item.placeholderText === "Custom name")
+    var closeButton = descendants(advancedWindow).find(item => item.tooltipText === "Close")
+    if (!check(nameField && aliasField && closeButton, "Corner style test controls are missing")) return false
+    var themed = [nameField.background, aliasField.background, closeButton,
+      menu.parent, menu.background, search.background, pickerList.itemAtIndex(pickerList.currentIndex)]
+    var sliderSurfaces = slider.children.filter(item => item.radius !== undefined)
+    if (!check(sliderSurfaces.length > 0, "Slider surfaces are missing")) return false
+    var previousRadius = Style.cornerRadius
+    for (var radius of [6, 9, 0]) {
+      Style.cornerRadius = radius
+      if (!check(themed.every(item => item && item.radius === radius),
+          "A button, dropdown or field did not follow the Omarchy radius " + radius)) return false
+      if (!check(sliderSurfaces.every(item => item.radius === 0),
+          "Changing the Omarchy radius rounded an audio slider")) return false
+    }
+    Style.cornerRadius = previousRadius
+    outputGroup.destroy()
+    device.destroy()
+    return true
   }
   QtObject {
     id: host
@@ -187,6 +218,7 @@ ShellRoot {
             "The dropdown did not reveal the current choice")) return
         if (!root.check(root.pickerScrollBar && root.pickerScrollBar.visible,
             "The overflowing dropdown did not show a scrollbar")) return
+        if (!root.checkCornerStyle(menu, search)) return
         pointer.keyClick(Qt.Key_9)
         pointer.keyClick(Qt.Key_6)
       } else if (root.phase === 8) {

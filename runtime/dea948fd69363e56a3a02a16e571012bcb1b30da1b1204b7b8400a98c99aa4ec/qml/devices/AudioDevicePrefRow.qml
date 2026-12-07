@@ -106,7 +106,7 @@ CursorSurface {
           color: "transparent"
           border.width: 1
           border.color: Commons.Color.accent
-          radius: 0
+          radius: Style.cornerRadius
         }
         onVisibleChanged: {
           if (!visible) return

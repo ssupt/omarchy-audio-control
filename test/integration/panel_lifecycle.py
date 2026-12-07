@@ -28,4 +28,4 @@ with tempfile.TemporaryDirectory(prefix='audio-panel-lifecycle-') as temporary:
     output = result.stdout+result.stderr
     assert result.returncode == 0 and 'PANEL_LIFECYCLE_SUCCESS' in output, output
     assert not any(error in output for error in ('PANEL_LIFECYCLE_FAILURE', 'ReferenceError:', 'TypeError:', 'Binding loop')), output
-print('PASS: mixer window handoff, slider wheel modes, and dropdown navigation')
+print('PASS: mixer window handoff, slider wheel modes, dropdown navigation, and Omarchy corner styles')
