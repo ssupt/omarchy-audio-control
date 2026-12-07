@@ -96,15 +96,23 @@ ShellRoot {
     if (!check(nameField && aliasField && closeButton, "Corner style test controls are missing")) return false
     var themed = [nameField.background, aliasField.background, closeButton,
       menu.parent, menu.background, search.background, pickerList.itemAtIndex(pickerList.currentIndex)]
+    slider.meterEnabled = true
+    slider.meterLevel = 0.6
+    slider.meterHold = 0.8
+    slider.tickCount = 3
     var sliderSurfaces = slider.children.filter(item => item.radius !== undefined)
-    if (!check(sliderSurfaces.length > 0, "Slider surfaces are missing")) return false
+    if (!check(sliderSurfaces.length > slider.tickCount, "Slider surfaces are missing")) return false
     var previousRadius = Style.cornerRadius
     for (var radius of [6, 9, 0]) {
       Style.cornerRadius = radius
       if (!check(themed.every(item => item && item.radius === radius),
           "A button, dropdown or field did not follow the Omarchy radius " + radius)) return false
-      if (!check(sliderSurfaces.every(item => item.radius === 0),
-          "Changing the Omarchy radius rounded an audio slider")) return false
+      if (!check(sliderSurfaces.every(function(item) {
+        if (radius === 0) return item.radius === 0
+        if (item.width === slider.width) return item.radius === radius
+        if (item.height === slider.trackHeight) return item.radius === slider.trackHeight / 2
+        return item.radius === item.width / 2
+      }), "An audio slider surface did not follow the Omarchy radius " + radius)) return false
     }
     Style.cornerRadius = previousRadius
     outputGroup.destroy()

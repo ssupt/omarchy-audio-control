@@ -11,9 +11,9 @@
     "service"
   ],
   "entryPoints": {
-    "barWidget": "runtime/dea948fd69363e56a3a02a16e571012bcb1b30da1b1204b7b8400a98c99aa4ec/qml/panels/Panel.qml",
-    "panel": "runtime/dea948fd69363e56a3a02a16e571012bcb1b30da1b1204b7b8400a98c99aa4ec/qml/panels/AdvancedAudio.qml",
-    "service": "runtime/dea948fd69363e56a3a02a16e571012bcb1b30da1b1204b7b8400a98c99aa4ec/qml/core/Service.qml"
+    "barWidget": "runtime/c79516a11d5be8fd29bb377342ec724cf8646c9aada7798b3e18fea4f74b7409/qml/panels/Panel.qml",
+    "panel": "runtime/c79516a11d5be8fd29bb377342ec724cf8646c9aada7798b3e18fea4f74b7409/qml/panels/AdvancedAudio.qml",
+    "service": "runtime/c79516a11d5be8fd29bb377342ec724cf8646c9aada7798b3e18fea4f74b7409/qml/core/Service.qml"
   },
   "barWidget": {
     "displayName": "Advanced Audio Control",

@@ -3,9 +3,8 @@ import qs.Ui
 import qs.Commons
 import qs.Commons as Commons
 
-// Sharp rectangular slider with a square cursor and one pointer owner for
-// the entire drag. The panel can scroll, so the press must keep its grab
-// outside the slider too.
+// The panel can scroll, so the slider keeps its pointer grab for the
+// entire drag, including outside its bounds.
 Item {
   id: root
 
@@ -32,7 +31,7 @@ Item {
   property color tickColor: bar ? bar.background : Commons.Color.background
 
   // Optional live level meter drawn inside the track. The volume fill dims
-  // so the solid meter reads through it; the square cursor marks the volume.
+  // so the solid meter reads through it; the knob marks the volume.
   // Levels are fractions of the full track, matching the volume scale.
   property bool meterEnabled: false
   property real meterLevel: 0
@@ -55,6 +54,7 @@ Item {
   readonly property real progress: Math.max(0, Math.min(1, (liveValue - minimum) / range))
   readonly property bool _hot: pointer.containsMouse || root.dragging
   readonly property bool mirrored: LayoutMirroring.enabled
+  readonly property bool rounded: Style.cornerRadius > 0
 
   function trackX(fraction) {
     return track.x + track.width * (root.mirrored ? 1 - fraction : fraction)
@@ -77,7 +77,7 @@ Item {
     anchors.leftMargin: root.knobSize / 2
     anchors.rightMargin: root.knobSize / 2
     height: root.trackHeight
-    radius: 0
+    radius: root.rounded ? height / 2 : 0
     color: root.trackColor
   }
 
@@ -86,7 +86,7 @@ Item {
     anchors.verticalCenter: track.verticalCenter
     anchors.left: track.left
     height: track.height
-    radius: 0
+    radius: track.radius
     color: root.meterEnabled ? Util.alpha(root.fillColor, 0.38) : root.fillColor
     width: track.width * root.progress
 
@@ -102,7 +102,7 @@ Item {
     anchors.verticalCenter: track.verticalCenter
     anchors.left: track.left
     height: track.height
-    radius: 0
+    radius: track.radius
     width: track.width * Math.max(0, Math.min(1, root.meterLevel))
     color: root.meterColor
 
@@ -114,7 +114,7 @@ Item {
     visible: root.meterEnabled && root.meterHold > 0.02
     width: Math.max(1, Style.space(2))
     height: track.height + Style.space(4)
-    radius: 0
+    radius: root.rounded ? width / 2 : 0
     anchors.verticalCenter: track.verticalCenter
     x: Math.max(track.x, Math.min(track.x + track.width - width,
       root.trackX(Math.min(1, root.meterHold)) - width / 2))
@@ -127,7 +127,7 @@ Item {
       required property int index
       width: Math.max(1, Style.space(2))
       height: track.height + Style.space(4)
-      radius: 0
+      radius: root.rounded ? width / 2 : 0
       color: root.tickColor
       anchors.verticalCenter: track.verticalCenter
       x: root.trackX(index / (root.tickCount - 1)) - width / 2
@@ -138,7 +138,7 @@ Item {
     id: knob
     width: root.knobSize
     height: root.knobSize
-    radius: 0
+    radius: root.rounded ? root.knobSize / 2 : 0
     color: root.knobColor
     borderSpec: Border.flat(root.bar ? root.bar.background : Commons.Color.background,
       Math.max(1, Style.space(2)))
@@ -158,7 +158,7 @@ Item {
 
   Rectangle {
     anchors.fill: parent
-    radius: 0
+    radius: Style.cornerRadius
     color: "transparent"
     border.color: root.fillColor
     border.width: root.hasCursor ? 1 : 0
