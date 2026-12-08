@@ -11,6 +11,13 @@ source "$script_dir/.audio-common"
 rules_file=${OMARCHY_AUDIO_RULES_FILE:-${XDG_CONFIG_HOME:-${HOME:?}/.config}/omarchy/audio-rules.json}
 action=${1:-show}
 maximum_store_bytes=1048576
+active_temp_file=""
+trap '[[ -n ${active_temp_file:-} ]] && rm -f -- "$active_temp_file"' EXIT
+
+[[ $rules_file == /* ]] || {
+  echo "Audio rules path must be absolute" >&2
+  exit 1
+}
 
 usage() {
   echo "Usage: audio-app-rules [show]" >&2
@@ -33,12 +40,12 @@ read_rules() {
   elif jq -se 'length == 1 and (.[0] | type) == "object"
       and ((.[0] | has("version") | not)
         or (.[0].version == 1 and (.[0].version | tojson == "1")))' \
-      "$rules_file" >/dev/null 2>&1; then
+      -- "$rules_file" >/dev/null 2>&1; then
     jq -cs '
       def clean($maximum):
         if type == "string" then
-          gsub("[\u0000-\u001f\u007f-\u009f\u200e\u200f\u2028-\u202e\u2066-\u2069]"; " ")
-          | gsub(" +"; " ")
+          gsub("[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]"; " ")
+          | gsub("[[:space:]]+"; " ")
           | sub("^ +"; "") | sub(" +$"; "")
           | .[0:$maximum]
         else "" end;
@@ -52,9 +59,9 @@ read_rules() {
         reduce ([(if ($value | type) == "array" then $value else [] end)[:256][]?
           | identifier(160)][]) as $entry
           ({seen: {}, values: []};
-            if (.seen | has($entry)) or (.values | length) >= $maximum then .
+            if (.seen | has($entry)) then .
             else .seen[$entry] = true | .values += [$entry] end)
-        | .values;
+        | .values[-$maximum:];
       def normalized_rules:
         reduce ([((if (.appRules | type) == "array" then .appRules else [] end)[:256][]?
           | select(type == "object")
@@ -65,9 +72,9 @@ read_rules() {
           | {app: $app, direction: .direction, target: $target})][]) as $rule
           ({seen: {}, values: []};
             ($rule.direction + ":" + $rule.app) as $key
-            | if (.seen | has($key)) or (.values | length) >= 64 then .
+            | if (.seen | has($key)) then .
               else .seen[$key] = true | .values += [$rule] end)
-        | .values;
+        | .values[-64:];
       def normalized_aliases:
         reduce ([((raw_devices
           | if (.aliases | type) == "object" then .aliases else {} end)
@@ -76,7 +83,8 @@ read_rules() {
           | (.value | clean(80)) as $label
           | select($node != "" and $label != "")
           | {key: $node, value: $label})][]) as $entry
-          ({}; if length >= 128 or has($entry.key) then . else .[$entry.key] = $entry.value end);
+          ([]; if any(.[]; .key == $entry.key) then . else . + [$entry] end)
+        | .[-128:] | from_entries;
       def normalized_groups:
         reduce ([((if (.outputGroups | type) == "array" then .outputGroups else [] end)[:64][]?
           | select(type == "object")
@@ -111,13 +119,13 @@ read_rules() {
           | {app: $app, direction: .direction})][]) as $entry
           ({seen: {}, values: []};
             ($entry.direction + ":" + $entry.app) as $key
-            | if ($rule_keys | has($key)) or (.seen | has($key)) or (.values | length) >= 64 then .
+            | if ($rule_keys | has($key)) or (.seen | has($key)) then .
               else .seen[$key] = true | .values += [$entry] end)
-        | .values;
+        | .values[-64:];
       .[0]
       | normalized_rules as $rules
       | normalized_pending_defaults($rules) as $pending
-      | {
+      | . + {
         version: 1,
         appRules: $rules,
         outputGroups: normalized_groups,
@@ -129,10 +137,10 @@ read_rules() {
             (raw_devices | if (.hidden | type) == "array" then .hidden else [] end); 64)
         }
       }
-      | if ($pending | length) > 0 then .pendingDefaultRoutes = $pending else . end
-    ' "$rules_file"
+      | if ($pending | length) > 0 then .pendingDefaultRoutes = $pending else del(.pendingDefaultRoutes) end
+    ' -- "$rules_file"
   elif jq -se 'length == 1 and (.[0] | type) == "object"' \
-      "$rules_file" >/dev/null 2>&1; then
+      -- "$rules_file" >/dev/null 2>&1; then
     echo "Audio rules use an unsupported schema version; refusing to overwrite them" >&2
     return 1
   else
@@ -145,7 +153,7 @@ write_rules() {
   local filter=$1
   shift
 
-  local rules_dir resolved_dir target_file temporary_file
+  local rules_dir resolved_dir target_file
   rules_dir=$(dirname -- "$rules_file")
   mkdir -p -- "$rules_dir"
   resolved_dir=$(readlink -f -- "$rules_dir") || {
@@ -157,28 +165,27 @@ write_rules() {
     "Audio rules are busy; try again" || return 1
   rules_file=$target_file
 
-  temporary_file=$(mktemp "$resolved_dir/.audio-rules.XXXXXX")
-  trap 'rm -f -- "$temporary_file"' EXIT
-  if ! read_rules | jq -c "$filter" "$@" >"$temporary_file"; then
-    rm -f -- "$temporary_file"
-    trap - EXIT
+  active_temp_file=$(mktemp -- "$resolved_dir/.audio-rules.XXXXXX")
+  if ! read_rules | jq -c "$filter" "$@" >"$active_temp_file"; then
+    rm -f -- "$active_temp_file"
+    active_temp_file=""
     return 1
   fi
-  if (( $(stat -c %s -- "$temporary_file" 2>/dev/null || printf '%s' "$((maximum_store_bytes + 1))") > maximum_store_bytes )); then
+  if (( $(stat -c %s -- "$active_temp_file" 2>/dev/null || printf '%s' "$((maximum_store_bytes + 1))") > maximum_store_bytes )); then
     echo "Audio rules exceed the maximum size; refusing to write them" >&2
-    rm -f -- "$temporary_file"
-    trap - EXIT
+    rm -f -- "$active_temp_file"
+    active_temp_file=""
     return 1
   fi
   if [[ -L $target_file || (-e $target_file && ! -f $target_file) ]]; then
     echo "Audio rules are not stored in a regular file" >&2
-    rm -f -- "$temporary_file"
-    trap - EXIT
+    rm -f -- "$active_temp_file"
+    active_temp_file=""
     return 1
   fi
-  chmod 600 "$temporary_file"
-  mv -f -- "$temporary_file" "$target_file"
-  trap - EXIT
+  chmod 600 -- "$active_temp_file"
+  mv -f -- "$active_temp_file" "$target_file"
+  active_temp_file=""
 }
 
 normalize_app() {

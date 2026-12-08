@@ -32,6 +32,7 @@ pub(super) fn routes(graph: &Graph) -> Vec<Value> {
             .take(4096)
             .filter(|n| {
                 n.properties.get("media.class").is_some_and(|v| v == class)
+                    && !crate::routing::monitor(n)
                     && n.properties
                         .get("application.id")
                         .is_none_or(|v| v != "ssupt.audio-control")

@@ -57,7 +57,13 @@ pub async fn select(native: &Handle, storage: Option<&Storage>, params: Set) -> 
     let reader = storage.clone();
     let _preference_lock = tokio::task::spawn_blocking(move || {
         let path = reader.path(Kind::Preferences)?;
-        std::fs::create_dir_all(path.parent().unwrap())?;
+        let parent = path.parent().ok_or_else(|| {
+            Failure::new(
+                "configuration_error",
+                "Audio preferences path has no parent directory",
+            )
+        })?;
+        std::fs::create_dir_all(parent)?;
         let suffix = if direction == Direction::Playback {
             ".output.lock"
         } else {
@@ -74,10 +80,9 @@ pub async fn select(native: &Handle, storage: Option<&Storage>, params: Set) -> 
     let name = node.name.clone();
     let previous_name = routing::default_name(&graph, direction);
     let configured_name = routing::configured_default_name(&graph, direction);
-    let mut old_nodes = graph
-        .nodes
-        .values()
-        .filter(|n| Some(&n.name) == previous_name.as_ref());
+    let mut old_nodes = graph.nodes.values().filter(|n| {
+        routing::endpoint_direction(n) == Some(direction) && Some(&n.name) == previous_name.as_ref()
+    });
     let previous = old_nodes.next().map(|n| routing::identity(&graph, n));
     if old_nodes.next().is_some() {
         return Err(Failure::new(
@@ -139,7 +144,7 @@ pub async fn select(native: &Handle, storage: Option<&Storage>, params: Set) -> 
             direction.configured_key(),
             Some(("Spa:String:JSON", json!({"name":name}).to_string())),
         )?);
-        let mut nodes = vec![params.identity.clone()];
+        let mut nodes = Vec::new();
         if let Some(prev) = previous.as_ref() {
             if prev.id != params.identity.id {
                 nodes.push(prev.clone());
@@ -150,11 +155,13 @@ pub async fn select(native: &Handle, storage: Option<&Storage>, params: Set) -> 
             generation: graph.generation.clone(),
             changes,
             nodes,
+            target_nodes: vec![params.identity.clone()],
             checks: vec![routing::change(&graph, 0, direction.default_key(), None)?],
         };
         let applied = async {
             native.metadata(batch.clone()).await?;
             routing::wait(native, |g| {
+                routing::endpoint(g, &params.identity, direction)?;
                 verify(
                     g,
                     &batch,
@@ -187,7 +194,8 @@ pub async fn select(native: &Handle, storage: Option<&Storage>, params: Set) -> 
                         if previous
                             .as_ref()
                             .is_none_or(|p| target.id != p.id || target.serial != p.serial)
-                            && target.id != params.identity.id
+                            && (target.id != params.identity.id
+                                || target.serial != params.identity.serial)
                         {
                             return Err(Failure::unknown(
                                 "Another client rerouted an application; default rollback was skipped",

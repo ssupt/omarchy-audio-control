@@ -27,11 +27,12 @@ Item {
   property bool speakerStopping: false
   property bool recoveryPending: false
   property bool refreshPending: false
+  property bool destroying: false
   property string snapshotRevision: ""
 
   readonly property bool serviceReady: !!service && service.ready
-  readonly property var serviceDiagnostics: service && service.ready && service.state.diagnostics
-    ? service.state.diagnostics : ({})
+  readonly property var serviceDiagnostics: service && service.ready && service.snapshot.diagnostics
+    ? service.snapshot.diagnostics : ({})
   readonly property bool refreshing: refreshPending || serviceDiagnostics.refreshing === true
   property bool copying: false
   readonly property bool speakerTesting: speakerProc.running || speakerStopping
@@ -45,6 +46,14 @@ Item {
   }
   onServiceDiagnosticsChanged: syncSnapshot()
   Component.onCompleted: syncSnapshot()
+  Component.onDestruction: {
+    destroying = true
+    recoveryPending = false
+    recoveryRefresh.stop()
+    statusTimer.stop()
+    if (speakerProc.running) speakerProc.running = false
+    if (recoveryProc.running) recoveryProc.running = false
+  }
 
   function syncSnapshot() {
     var revision = String(serviceDiagnostics.revision || "")
@@ -88,6 +97,7 @@ Item {
     error = ""
     refreshPending = true
     service.request("diagnostics.refresh", {}, function(_result, failure) {
+      if (root.destroying) return
       root.refreshPending = false
       root.syncSnapshot()
       if (failure) {
@@ -104,6 +114,7 @@ Item {
     if (!service || !service.ready) return
     copying = true
     service.request("diagnostics.copy", {}, function(_result, failure) {
+      if (root.destroying) return
       root.copying = false
       root.showStatus(failure ? "Could not copy the support report"
         : "Copied the support report", !!failure)
@@ -162,6 +173,7 @@ Item {
   Process {
     id: speakerProc
     onRunningChanged: {
+      if (root.destroying) return
       if (!running && root.speakerStopping) {
         root.speakerCancelled = false
         root.speakerStopping = false
@@ -172,6 +184,7 @@ Item {
       }
     }
     onExited: function(exitCode) {
+      if (root.destroying) return
       if (root.speakerCancelled) {
         root.speakerCancelled = false
         root.speakerStopping = false
@@ -195,6 +208,7 @@ Item {
   Process {
     id: recoveryProc
     onExited: function(exitCode) {
+      if (root.destroying) return
       root.showStatus(exitCode === 0
         ? "Finished Omarchy audio recovery"
         : "Could not complete Omarchy audio recovery", exitCode !== 0)

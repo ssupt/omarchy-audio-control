@@ -32,9 +32,16 @@ with tempfile.TemporaryDirectory(prefix='audio-routes-') as temporary:
     fixture = work/'routed-device'
     subprocess.run(['cc', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
                     str(ROOT/'test/fixtures/routed-device.c'), '-o', str(fixture), *flags], check=True)
+    restarts = work/'restarts'
+    systemctl = work/'systemctl'
+    systemctl.write_text('#!/bin/sh\n[ "$*" = "--user restart wireplumber.service" ] || exit 2\n'
+                         'echo restart >> "$XDG_RUNTIME_DIR/restarts"\n'
+                         'test -f "$XDG_RUNTIME_DIR/restart-ok"\n')
+    systemctl.chmod(0o755)
     env = dict(os.environ, XDG_RUNTIME_DIR=temporary, PIPEWIRE_RUNTIME_DIR=temporary,
                PIPEWIRE_REMOTE='audio-test', XDG_CONFIG_HOME=str(work/'config'),
                XDG_STATE_HOME=str(work/'state'), XDG_CACHE_HOME=str(work/'cache'),
+               PATH=str(work) + os.pathsep + os.environ['PATH'],
                AUDIO_CONTROL_PRIVATE_RUNTIME_DIR=temporary, PULSE_SERVER='unix:'+str(work/'pulse'))
     for key in ('OMARCHY_AUDIO_HELPERS_DIR', 'OMARCHY_AUDIO_CONTROL_FILE',
                 'OMARCHY_AUDIO_PREFERENCES_FILE', 'OMARCHY_AUDIO_RULES_FILE', 'OMARCHY_AUDIO_SCENES_FILE'):
@@ -56,7 +63,7 @@ with tempfile.TemporaryDirectory(prefix='audio-routes-') as temporary:
             control = work/'device-control'
             control.write_text('normal')
             device_process = start([str(fixture), str(control)])
-            start([str(BINARY)])
+            backend = start([str(BINARY)])
             path = work/'omarchy-audio-control/backend.sock'
             until(path.exists)
             client = Client(path)
@@ -199,6 +206,48 @@ with tempfile.TemporaryDirectory(prefix='audio-routes-') as temporary:
             assert reply['error']['code'] == 'stale_node', reply
             print('PASS: native port selection, scene ports, stale/unavailable targets, delayed confirmation and rollback')
             print('PASS: native profiles, ports, scene capture, hardware levels, delayed confirmation and removal')
+
+            name = 'alsa_output.test_pcm'
+            rule = {'matches': [{'node.name': name}],
+                    'actions': {'update-props': {'audio.rate': 48000, 'audio.format': 'S16LE'}}}
+            config = work/'config/wireplumber/wireplumber.conf.d/90-omarchy-audio-control-pcm.conf'
+            config.parent.mkdir(parents=True, exist_ok=True)
+            config.write_text(json.dumps({'omarchy.audio-control.pcm-version': 1, 'monitor.alsa.rules': [rule]}))
+            device_process = start([str(fixture), str(control), '--pcm'])
+            def pcm_ready(state):
+                return any(d['name'] == name for d in state.get('pcmDevices', []))
+            client.wait_state(pcm_ready)
+            reset = {'name': name, 'mode': None}
+            assert client.request('pcm.set', reset)['outcome'] == 'saved'
+            assert json.loads(config.read_text())['monitor.alsa.rules'] == []
+            client.close()
+            client = None
+            backend.terminate()
+            backend.wait(timeout=5)
+            start([str(BINARY)])
+            until(path.exists)
+            client = Client(path)
+            client.request('state.subscribe')
+            state = client.wait_state(pcm_ready)
+            assert name in client.request('pcm.read', {'includePending': True})['pendingResets']
+            assert client.request('pcm.read') == {}
+            old_identity = next(d['identity'] for d in state['pcmDevices'] if d['name'] == name)
+            (work/'restart-ok').touch()
+            retry = client.send('pcm.set', reset)
+            until(lambda: restarts.read_text().splitlines() == ['restart', 'restart'])
+            device_process.terminate()
+            device_process.wait(timeout=5)
+            client.wait_state(lambda s: all(d['name'] != name for d in s['pcmDevices']))
+            start([str(fixture), str(control), '--pcm'])
+            assert client.response(retry)['result']['outcome'] == 'applied'
+            state = client.wait_state(pcm_ready)
+            new_node = next(n for n in state['nodes'] if n['name'] == name)
+            assert new_node['serial'] != old_identity['serial']
+            assert (new_node['properties']['audio.rate'], new_node['properties']['audio.format']) == ('48000', 'S16LE')
+            assert client.request('pcm.read', {'includePending': True})['pendingResets'] == []
+            assert client.request('pcm.set', reset)['outcome'] == 'applied'
+            assert restarts.read_text().splitlines() == ['restart', 'restart']
+            print('PASS: failed PCM reset survives a daemon restart and confirms unchanged hardware format on retry')
         except Exception:
             log.flush()
             print((work/'log').read_text()[-5000:], file=sys.stderr)

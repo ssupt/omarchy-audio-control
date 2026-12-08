@@ -10,6 +10,7 @@ CursorSurface {
   required property int rowIndex
   required property string deviceLabel
   required property real balanceValue
+  property bool wheelAdjustsSliders: false
   property string fontFamily: Style.font.family
 
   signal cursorRequested()
@@ -64,6 +65,8 @@ CursorSurface {
     }
 
     Row {
+      LayoutMirroring.enabled: false
+      LayoutMirroring.childrenInherit: true
       width: parent.width
       spacing: Style.space(8)
 
@@ -78,6 +81,7 @@ CursorSurface {
       }
 
       AudioSlider {
+        wheelAdjustsSliders: root.wheelAdjustsSliders
         width: parent.width - Style.space(40)
         minimum: -1
         maximum: 1

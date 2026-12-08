@@ -122,6 +122,7 @@ impl Service {
             generation: params.generation,
             changes,
             nodes: vec![],
+            target_nodes: vec![],
             checks: vec![],
         };
         if batch.confirmed(&graph) {

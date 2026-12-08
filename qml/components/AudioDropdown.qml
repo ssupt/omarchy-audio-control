@@ -1,101 +1,107 @@
 import QtQuick
-import QtQuick.Controls
+import QtQuick.Controls as QQC
 import qs.Ui
 import qs.Commons
 import qs.Commons as Commons
 
-// Themed single-select dropdown. Trigger row paints with the kit's focus
-// chrome; the popup anchors below and uses Commons.Color.popups.background +
-// Commons.Color.popups.border so it reads as a panel surface rather than the
-// platform-native ComboBox look.
-//
-// `options` accepts either a plain string[] or an array of
-// { value, label } objects (label is what we render; value is what we
-// emit). Mixing is fine — each row is interpreted independently.
-//
-// Keyboard: Tab to focus the trigger, Enter/Space opens, Esc closes,
-// j/k or Up/Down walks options inside the open popup, Enter selects.
-// A sibling SearchableDropdown reuses the same visuals but adds an
-// embedded filter input — keep the two separate so each stays simple.
 Item {
   id: root
 
   property string label: ""
   property string value: ""
   property var options: []
+  property bool multiple: false
+  property var values: []
+  property string triggerLabel: "Choose an option"
+  property string emptyText: "No options available"
+  property string searchPlaceholder: "Search"
+  property string noMatchesText: "No matches"
+  property bool triggerFocusable: false
 
   property color foreground: Commons.Color.popups.text
   property color background: Commons.Color.popups.background
   property color popupBorder: Commons.Color.popups.border
   property color accent: Commons.Color.accent
-  readonly property var popupBorderSpec: Border.localOrSurfaceSpec("popups", "border", popupBorder, Commons.Color.popups.border, Style.normalBorderWidth)
   property string fontFamily: Style.font.family
   property int rowHeight: Style.spacing.controlHeight
-  property int popupRowHeight: Style.spacing.popupRowHeight
+  property int popupRowHeight: Style.space(34)
   property bool showLabel: true
-  property string popupDirection: "down"  // "down" | "up" | "right" | "left"
-  property string popupSideAlignment: "top"  // "top" | "center" | "bottom"
-  property int popupAnchorHeight: rowHeight
+  property string popupDirection: "down"
   property int popupWidth: 0
-  property int popupGap: Style.spacing.xxs
   property int popupOffsetX: 0
-  // Optional compact trigger that reduces the control to its directional
-  // submenu affordance while preserving pointer and keyboard behavior.
   property bool chevronOnly: false
   property bool showChevron: true
   property bool triggerChrome: true
-
-  // Panel-cursor flag. When true, the trigger renders the shared
-  // hover-cursor state. Active Qt focus defaults to the same visuals.
-  // Emits `hovered(bool)` on pointer enter/leave so the panel can keep
-  // its cursor state in sync with the mouse.
   property bool hasCursor: false
 
-  // popupOpen + open()/close()/toggle() let a parent panel know when the
-  // dropdown owns keys (its embedded ListView is active) and suspend its
-  // own keyCatcher so j/k inside the popup don't double-drive the panel
-  // cursor.
-  readonly property bool popupOpen: popup.opened
-  function open() { if (enabled) popup.open() }
-  function close() { popup.close() }
-  function toggle() {
-    if (popup.opened) popup.close()
-    else if (enabled) popup.open()
-  }
+  readonly property bool popupOpen: menu.visible
+  readonly property bool searchable: options.length > 8
 
   signal changed(string value)
+  signal selectionChanged(var values)
   signal hovered(bool isHovered)
 
-  onEnabledChanged: if (!enabled) popup.close()
-
-  function optionValue(o) {
-    return (o && typeof o === "object") ? String(o.value) : String(o)
+  function open() {
+    if (enabled && visible) menu.open()
   }
-  function optionLabel(o) {
-    return (o && typeof o === "object") ? String(o.label) : String(o)
+  function close() { menu.close() }
+  function toggle() { if (popupOpen) close(); else open() }
+
+  onEnabledChanged: if (!enabled) close()
+  onVisibleChanged: if (!visible) close()
+
+  function optionValue(option) {
+    return option && typeof option === "object" ? String(option.value) : String(option)
+  }
+  function optionLabel(option) {
+    return option && typeof option === "object" ? String(option.label ?? option.value) : String(option)
+  }
+  function isSelected(option) {
+    var key = optionValue(option)
+    return multiple ? values.indexOf(key) >= 0 : key === value
   }
   function currentLabel() {
-    for (var i = 0; i < options.length; i++) {
-      if (optionValue(options[i]) === value) return optionLabel(options[i])
+    if (multiple) {
+      if (values.length > 1) return values.length + " selected"
+      if (values.length === 0) return ""
     }
-    return value
+    var key = multiple ? values[0] : value
+    var option = options.find(function(entry) { return optionValue(entry) === key })
+    return option === undefined ? key : optionLabel(option)
+  }
+  function commit(option) {
+    if (option === null || option === undefined) return
+    var key = optionValue(option)
+    if (!multiple) {
+      menu.dismiss()
+      changed(key)
+      return
+    }
+    var selected = values.slice()
+    var index = selected.indexOf(key)
+    if (index >= 0) selected.splice(index, 1)
+    else selected.push(key)
+    selectionChanged(selected)
   }
 
   implicitWidth: Style.spacing.dropdownWidth
-  implicitHeight: showLabel && label !== "" ? rowHeight + Style.spacing.huge : rowHeight
+  implicitHeight: content.implicitHeight
 
   Column {
-    anchors.fill: parent
+    id: content
+    width: parent.width
     spacing: Style.spacing.labelGap
 
     Text {
       textFormat: Text.PlainText
       visible: root.showLabel && root.label !== ""
+      width: parent.width
       text: root.label
       color: Qt.darker(root.foreground, 1.4)
       font.family: root.fontFamily
       font.pixelSize: Style.font.caption
       font.bold: true
+      elide: Text.ElideRight
     }
 
     BorderSurface {
@@ -103,19 +109,18 @@ Item {
       width: parent.width
       height: root.rowHeight
       radius: Style.cornerRadius
-
-      readonly property bool _focused: trigger.activeFocus
-      readonly property bool _hot: triggerHover.hovered || root.hasCursor
-      readonly property var _borderSpec: root.triggerChrome
-        ? Border.controlSpec(trigger._focused ? "focus" : (trigger._hot ? "hover-cursor" : "normal"), root.foreground, root.accent)
-        : Border.none()
-
+      readonly property bool focused: activeFocus || root.popupOpen
+      readonly property bool hot: triggerHover.hovered || root.hasCursor
       color: root.triggerChrome
-        ? Style.controlFill(trigger._focused, trigger._hot, root.foreground, root.accent)
-        : "transparent"
-      borderSpec: _borderSpec
-
-      activeFocusOnTab: true
+        ? Style.controlFill(focused, hot, root.foreground, root.accent) : "transparent"
+      borderSpec: root.triggerChrome
+        ? Border.controlSpec(focused ? "focus" : (hot ? "hover-cursor" : "normal"),
+            root.foreground, root.accent)
+        : Border.none()
+      activeFocusOnTab: root.triggerFocusable
+      Accessible.role: Accessible.ComboBox
+      Accessible.name: root.label || root.currentLabel() || root.triggerLabel
+      Accessible.onPressAction: root.toggle()
 
       HoverHandler {
         id: triggerHover
@@ -123,222 +128,346 @@ Item {
       }
 
       Keys.onPressed: function(event) {
-        if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter
-            || event.key === Qt.Key_Space || event.key === Qt.Key_Down) {
-          popup.opened ? popup.close() : popup.open()
+        if ([Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space, Qt.Key_Down].includes(event.key)) {
+          root.toggle()
           event.accepted = true
-        } else if (event.key === Qt.Key_Escape && popup.opened) {
-          popup.close(); event.accepted = true
         }
       }
 
       Text {
+        id: triggerLabel
         textFormat: Text.PlainText
         visible: !root.chevronOnly
         anchors.left: parent.left
-        anchors.right: chevron.left
+        anchors.right: chevron.visible ? chevron.left : parent.right
         anchors.verticalCenter: parent.verticalCenter
         anchors.leftMargin: trigger.borderLeft + Style.spacing.controlPaddingX
-        anchors.rightMargin: trigger.borderRight + Style.spacing.md
-        text: root.currentLabel()
-        color: root.foreground
+        anchors.rightMargin: Style.spacing.controlGap
+        text: root.currentLabel() || root.triggerLabel
+        color: root.currentLabel() ? root.foreground : Qt.darker(root.foreground, 1.4)
         font.family: root.fontFamily
         font.pixelSize: Style.font.body
         elide: Text.ElideRight
       }
 
       Text {
-        textFormat: Text.PlainText
         id: chevron
+        textFormat: Text.PlainText
         visible: root.showChevron
         anchors.right: root.chevronOnly ? undefined : parent.right
         anchors.horizontalCenter: root.chevronOnly ? parent.horizontalCenter : undefined
         anchors.verticalCenter: parent.verticalCenter
         anchors.rightMargin: root.chevronOnly ? 0 : trigger.borderRight + Style.spacing.controlGap
-        text: root.popupDirection === "right" ? "󰅂"
-          : (root.popupDirection === "left" ? "󰅁"
-          : (root.popupDirection === "up" ? "󰅃" : "󰅀"))
-        color: Qt.darker(root.foreground, 1.2)
+        text: root.popupOpen ? "󰅃" : "󰅀"
+        color: root.popupOpen ? root.accent : Qt.darker(root.foreground, 1.25)
         font.family: root.fontFamily
         font.pixelSize: Style.font.body
       }
 
-      MouseArea {
-        property bool popupWasOpenOnPress: false
+      PanelToolTip {
+        visible: triggerHover.hovered && triggerLabel.truncated && !root.popupOpen && !root.chevronOnly
+        text: triggerLabel.text
+      }
 
-        anchors.fill: parent
+      TapHandler {
         cursorShape: Qt.PointingHandCursor
-        onPressed: popupWasOpenOnPress = popup.opened
-        onClicked: {
+        onTapped: {
           trigger.forceActiveFocus()
-          popupWasOpenOnPress ? popup.close() : popup.open()
+          root.toggle()
         }
       }
 
-      Popup {
-        id: popup
-        popupType: Popup.Item
-        property real _anchorWindowX: 0
-        property real _anchorWindowY: 0
-        readonly property var _windowContent: trigger.Window.window
-          ? trigger.Window.window.contentItem : null
-        readonly property real _windowWidth: _windowContent ? _windowContent.width : 0
-        readonly property real _windowHeight: _windowContent ? _windowContent.height : 0
-        readonly property real _edgeMargin: Style.spacing.sm
-        readonly property real rowsHeight: root.options.length * root.popupRowHeight
-          + Math.max(0, root.options.length - 1) * Style.spacing.labelGap
-        readonly property real cappedRowsHeight: root.popupRowHeight * 8
-          + 7 * Style.spacing.labelGap
-        readonly property real _idealX: (root.popupDirection === "right" ? trigger.width + root.popupGap
-          : (root.popupDirection === "left" ? -width - root.popupGap : 0)) + root.popupOffsetX
-        readonly property real _idealY: root.popupDirection === "down" ? root.popupAnchorHeight + root.popupGap
-          : (root.popupDirection === "up" ? -implicitHeight - root.popupGap
-          : (root.popupSideAlignment === "center" ? (root.popupAnchorHeight - implicitHeight) / 2
-          : (root.popupSideAlignment === "bottom" ? root.popupAnchorHeight - implicitHeight : 0)))
-        x: _windowWidth > 0
-          ? Math.max(_edgeMargin - _anchorWindowX,
-              Math.min(_windowWidth - _edgeMargin - width - _anchorWindowX, _idealX))
-          : _idealX
-        y: _windowHeight > 0
-          ? Math.max(_edgeMargin - _anchorWindowY,
-              Math.min(_windowHeight - _edgeMargin - implicitHeight - _anchorWindowY, _idealY))
-          : _idealY
-        width: {
-          var desired = root.popupWidth > 0 ? root.popupWidth : trigger.width
-          return _windowWidth > 0
-            ? Math.min(desired, Math.max(0, _windowWidth - 2 * _edgeMargin)) : desired
-        }
-        padding: Style.spacing.hairline
-        leftPadding: Border.left(root.popupBorderSpec) + Style.spacing.hairline
-        rightPadding: Border.right(root.popupBorderSpec) + Style.spacing.hairline
-        topPadding: Border.top(root.popupBorderSpec) + Style.spacing.hairline
-        bottomPadding: Border.bottom(root.popupBorderSpec) + Style.spacing.hairline
-        // Include the real insets in the popup height. If the viewport is even
-        // a few pixels shorter than its rows, ListView scrolls when keyboard
-        // selection reaches the last option and makes the whole menu appear to
-        // jump despite every option already fitting on screen.
-        implicitHeight: {
-          var desired = Math.min(rowsHeight, cappedRowsHeight) + topPadding + bottomPadding
-          return _windowHeight > 0
-            ? Math.min(desired, Math.max(0, _windowHeight - 2 * _edgeMargin)) : desired
-        }
+      QQC.Popup {
+        id: menu
+        objectName: "audioDropdownPopup"
+        popupType: QQC.Popup.Item
         focus: true
-        // A trigger press is handled by the MouseArea above. Keeping it inside
-        // the close boundary prevents the default outside-press handler from
-        // closing first and making that same click immediately reopen it.
-        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutsideParent
+        closePolicy: QQC.Popup.CloseOnEscape | QQC.Popup.CloseOnPressOutsideParent
 
+        readonly property Item windowContent: trigger.Window.window ? trigger.Window.window.contentItem : null
+        readonly property real edge: Style.space(8)
+        readonly property real gap: Style.space(4)
+        property point anchor: Qt.point(0, 0)
+        readonly property real spaceAbove: anchor.y - gap - edge
+        readonly property real spaceBelow: windowContent ? windowContent.height - anchor.y - trigger.height - gap - edge : preferredHeight
+        readonly property bool canOpenLeft: anchor.x >= width + gap + edge
+        readonly property bool canOpenRight: windowContent
+          && windowContent.width - anchor.x - trigger.width >= width + gap + edge
+        readonly property bool left: root.popupDirection === "left" ? canOpenLeft : root.popupDirection === "right" && !canOpenRight && canOpenLeft
+        readonly property bool right: root.popupDirection === "right" ? canOpenRight : root.popupDirection === "left" && !canOpenLeft && canOpenRight
+        readonly property bool above: root.popupDirection === "up"
+          ? spaceAbove >= preferredHeight || spaceAbove >= spaceBelow
+          : spaceBelow < preferredHeight && spaceAbove > spaceBelow
+        readonly property real searchHeight: root.searchable ? Style.space(44) : 0
+        readonly property real preferredHeight: Math.max(1, Math.min(root.options.length, 8))
+          * root.popupRowHeight + searchHeight + topPadding + bottomPadding
+        readonly property real windowHeight: windowContent ? Math.max(0, windowContent.height - edge * 2) : preferredHeight
+        readonly property real verticalSpace: above ? spaceAbove : spaceBelow
+        readonly property real horizontalAnchor: root.LayoutMirroring.enabled ? trigger.width - width : 0
+        property Item previousFocus: null
+
+        width: {
+          var desired = Math.max(root.popupWidth || trigger.width, Style.space(300))
+          return windowContent ? Math.min(desired, Math.max(0, windowContent.width - edge * 2)) : desired
+        }
+        height: {
+          if (left || right) return Math.min(preferredHeight, windowHeight)
+          var minimum = searchHeight + root.popupRowHeight + topPadding + bottomPadding
+          return Math.min(preferredHeight, windowHeight, Math.max(minimum, verticalSpace))
+        }
+        x: {
+          var offsetX = root.LayoutMirroring.enabled ? -root.popupOffsetX : root.popupOffsetX
+          var wanted = left ? -width - gap : (right ? trigger.width + gap : horizontalAnchor + offsetX)
+          if (!windowContent) return wanted
+          return Math.max(edge - anchor.x, Math.min(wanted, windowContent.width - edge - width - anchor.x))
+        }
+        y: {
+          var wanted = left || right ? (trigger.height - height) / 2 : (above ? -height - gap : trigger.height + gap)
+          if (!windowContent) return wanted
+          return Math.max(edge - anchor.y, Math.min(wanted, windowContent.height - edge - height - anchor.y))
+        }
+
+        padding: Style.space(6)
         background: BorderSurface {
           color: root.background
-          borderSpec: root.popupBorderSpec
+          borderSpec: Border.localOrSurfaceSpec("popups", "border", root.popupBorder,
+            Commons.Color.popups.border, Style.normalBorderWidth)
           radius: Style.cornerRadius
         }
-
-        function reposition() {
-          if (!_windowContent) return
-          var point = trigger.mapToItem(_windowContent, 0, 0)
-          _anchorWindowX = point.x
-          _anchorWindowY = point.y
+        enter: Transition {
+          NumberAnimation { property: "opacity"; from: 0; to: 1; duration: Style.duration(100); easing.type: Easing.OutCubic }
         }
 
-        onAboutToShow: reposition()
+        function place() {
+          if (!windowContent) return
+          var next = trigger.mapToItem(windowContent, 0, 0)
+          if (next.x !== anchor.x || next.y !== anchor.y) anchor = next
+        }
+        function dismiss() {
+          close()
+          var target = previousFocus || trigger
+          if (target.visible && target.enabled) target.forceActiveFocus()
+        }
+        function move(step) {
+          if (list.count <= 0) { list.currentIndex = -1; return }
+          list.currentIndex = Math.max(0, Math.min(list.count - 1, list.currentIndex + step))
+        }
+
+        function focusOptions() {
+          if (!visible || search.activeFocus || list.activeFocus) return
+          if (root.searchable) search.forceActiveFocus()
+          else list.forceActiveFocus()
+        }
+
+        onAboutToShow: {
+          previousFocus = trigger.Window.window ? trigger.Window.window.activeFocusItem : null
+          place()
+          search.clear()
+          list.restoreSelection()
+        }
+        onVisibleChanged: if (visible) Qt.callLater(focusOptions)
+
         onOpened: {
-          reposition()
-          optionList.hoveredIndex = -1
-          optionList.pointerActive = false
-          // A caller may intentionally preserve a state that is not offered as
-          // a menu action. Leave it unhighlighted instead of pretending the
-          // first option is selected; Down/j still advances from -1 to row 0.
-          optionList.currentIndex = optionList.indexOfValue(root.value)
-          optionList.forceActiveFocus()
+          focusOptions()
+          if (list.currentIndex >= 0) list.positionViewAtIndex(list.currentIndex, ListView.Contain)
         }
 
-        contentItem: ListView {
-          id: optionList
-          spacing: Style.spacing.labelGap
-          property int hoveredIndex: -1
-          property bool pointerActive: false
-          readonly property int highlightedIndex: pointerActive && hoveredIndex >= 0
-            ? hoveredIndex : currentIndex
+        // The trigger can move while a scroll view is still decelerating.
+        Timer { interval: 50; repeat: true; running: menu.visible; onTriggered: menu.place() }
 
-          HoverHandler {
-            onHoveredChanged: if (!hovered) {
-              optionList.pointerActive = false
-              optionList.hoveredIndex = -1
-            }
-          }
-
-          Keys.priority: Keys.BeforeItem
-          Keys.onPressed: function(event) {
-            if (event.key === Qt.Key_Escape) { popup.close(); event.accepted = true }
-            else if (event.key === Qt.Key_Down || event.text === "j") {
-              optionList.pointerActive = false
-              optionList.hoveredIndex = -1
-              optionList.currentIndex = Math.min(root.options.length - 1, optionList.currentIndex + 1)
-              event.accepted = true
-            } else if (event.key === Qt.Key_Up || event.text === "k") {
-              optionList.pointerActive = false
-              optionList.hoveredIndex = -1
-              optionList.currentIndex = Math.max(0, optionList.currentIndex - 1)
-              event.accepted = true
-            } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
-              optionList.selectCurrent(); event.accepted = true
-            }
-          }
-          implicitHeight: contentHeight
-          clip: true
-          boundsBehavior: Flickable.StopAtBounds
-          model: root.options
-          currentIndex: -1
-
-          function indexOfValue(v) {
-            for (var i = 0; i < root.options.length; i++)
-              if (root.optionValue(root.options[i]) === v) return i
-            return -1
-          }
-
-          function selectCurrent() {
-            if (currentIndex < 0 || currentIndex >= root.options.length) return
-            var v = root.optionValue(root.options[currentIndex])
-            root.changed(v)
-            popup.close()
-          }
-
-          delegate: Rectangle {
-            required property var modelData
-            required property int index
-            width: optionList.width
-            height: root.popupRowHeight
-            color: index === optionList.highlightedIndex
-              ? Style.hoverFillFor(root.foreground, root.accent)
-              : "transparent"
-
-            Text {
-              textFormat: Text.PlainText
-              anchors.left: parent.left
-              anchors.right: parent.right
-              anchors.verticalCenter: parent.verticalCenter
-              anchors.leftMargin: Style.spacing.controlPaddingX
-              anchors.rightMargin: Style.spacing.controlPaddingX
-              text: root.optionLabel(modelData)
-              color: index === optionList.highlightedIndex
-                ? Style.hoverStateColor(root.foreground, root.accent) : root.foreground
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.body
-              elide: Text.ElideRight
+        contentItem: Item {
+          QQC.TextField {
+            id: search
+            objectName: "audioDropdownSearch"
+            visible: root.searchable
+            width: parent.width
+            height: root.searchable ? menu.searchHeight - Style.space(4) : 0
+            placeholderText: root.searchPlaceholder
+            Accessible.name: placeholderText
+            color: root.foreground
+            placeholderTextColor: Qt.darker(root.foreground, 1.45)
+            selectionColor: root.accent
+            selectedTextColor: root.background
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.body
+            leftPadding: Style.space(10)
+            rightPadding: search.text === "" ? Style.space(10) : clearSearch.width + Style.space(8)
+            selectByMouse: true
+            background: Rectangle {
+              radius: Style.cornerRadius
+              color: Style.normalFillFor(root.foreground, root.accent)
+              border.color: search.activeFocus ? Style.focusBorderFor(root.foreground, root.accent) : "transparent"
             }
 
-            MouseArea {
-              anchors.fill: parent
-              hoverEnabled: true
-              cursorShape: Qt.PointingHandCursor
-              onPositionChanged: {
-                optionList.pointerActive = true
-                optionList.hoveredIndex = parent.index
+            Keys.onEscapePressed: menu.dismiss()
+            Keys.onDownPressed: {
+              if (list.count > 0) {
+                if (list.currentIndex < 0) menu.move(1)
+                list.keyboardNavigating = true
+                list.forceActiveFocus()
               }
-              onClicked: {
-                optionList.currentIndex = parent.index
-                optionList.selectCurrent()
+            }
+            onAccepted: if (list.currentIndex >= 0 && list.currentIndex < list.count) root.commit(list.model[list.currentIndex])
+          }
+
+          Button {
+            id: clearSearch
+            anchors.right: search.right
+            anchors.rightMargin: Style.space(3)
+            anchors.verticalCenter: search.verticalCenter
+            visible: search.visible && search.text !== ""
+            iconText: "󰅖"
+            tooltipText: "Clear search"
+            foreground: root.foreground
+            onClicked: {
+              search.clear()
+              search.forceActiveFocus()
+            }
+          }
+
+          Text {
+            textFormat: Text.PlainText
+            visible: list.count === 0
+            anchors.centerIn: list
+            text: search.text === "" ? root.emptyText : root.noMatchesText
+            color: Qt.darker(root.foreground, 1.35)
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.body
+          }
+
+          ListView {
+            id: list
+            objectName: "audioDropdownOptions"
+            anchors.fill: parent
+            anchors.topMargin: menu.searchHeight
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+            keyNavigationEnabled: false
+            readonly property bool overflows: count * root.popupRowHeight > height
+            readonly property real scrollGutter: overflows ? scrollbar.width + Style.space(3) : 0
+            readonly property real optionWidth: width - scrollGutter
+            readonly property real optionX: root.LayoutMirroring.enabled ? scrollGutter : 0
+            readonly property int hoveredIndex: listHover.hovered
+              && listHover.point.position.x >= optionX
+              && listHover.point.position.x < optionX + optionWidth
+              ? indexAt(listHover.point.position.x + contentX, listHover.point.position.y + contentY) : -1
+            property bool keyboardNavigating: false
+            model: {
+              var query = root.searchable ? search.text.trim().toLowerCase() : ""
+              if (!query) return root.options
+              var terms = query.split(/\s+/)
+              return root.options.filter(function(option) {
+                var text = root.optionLabel(option).toLowerCase()
+                return terms.every(function(term) { return text.includes(term) })
+              })
+            }
+            function restoreSelection() {
+              keyboardNavigating = false
+              var selected = model.findIndex(function(option) { return root.isSelected(option) })
+              currentIndex = selected >= 0 || !search.text || count === 0 ? selected : 0
+            }
+            onModelChanged: restoreSelection()
+
+            HoverHandler {
+              id: listHover
+              onHoveredChanged: if (hovered) list.keyboardNavigating = false
+              onPointChanged: if (hovered) list.keyboardNavigating = false
+            }
+
+            QQC.ScrollBar.vertical: QQC.ScrollBar {
+              id: scrollbar
+              objectName: "audioDropdownScrollBar"
+              visible: list.overflows
+              policy: list.overflows ? QQC.ScrollBar.AlwaysOn : QQC.ScrollBar.AlwaysOff
+              width: Style.space(8)
+              contentItem: Rectangle {
+                radius: width / 2
+                color: Util.alpha(root.foreground, scrollbar.active ? 0.65 : 0.35)
+              }
+            }
+
+            Keys.onPressed: function(event) {
+              var key = event.key
+              if (key === Qt.Key_Escape) menu.dismiss()
+              else if (key === Qt.Key_Up || event.text === "k") {
+                if (currentIndex <= 0 && root.searchable) search.forceActiveFocus()
+                else menu.move(-1)
+              } else if (key === Qt.Key_Down || event.text === "j") menu.move(1)
+              else if (key === Qt.Key_Home) { if (count > 0) currentIndex = 0 }
+              else if (key === Qt.Key_End) { if (count > 0) currentIndex = count - 1 }
+              else if (key === Qt.Key_PageUp) menu.move(-Math.max(1, Math.floor(height / root.popupRowHeight)))
+              else if (key === Qt.Key_PageDown) menu.move(Math.max(1, Math.floor(height / root.popupRowHeight)))
+              else if (key === Qt.Key_Return || key === Qt.Key_Enter || key === Qt.Key_Space) {
+                if (currentIndex >= 0 && currentIndex < count) root.commit(model[currentIndex])
+              } else if (root.searchable && event.text === "/") search.forceActiveFocus()
+              else return
+              keyboardNavigating = true
+              event.accepted = true
+            }
+
+            delegate: Rectangle {
+              id: optionRow
+              required property var modelData
+              required property int index
+              readonly property bool selected: root.isSelected(modelData)
+              readonly property bool action: !!modelData && modelData.action === true
+              readonly property bool hot: list.keyboardNavigating
+                ? list.activeFocus && ListView.isCurrentItem : list.hoveredIndex === index
+              x: list.optionX
+              width: list.optionWidth
+              height: root.popupRowHeight
+              radius: Style.cornerRadius
+              color: hot ? Style.hoverFillFor(root.foreground, root.accent) : "transparent"
+              border.width: hot ? Style.hoverBorderWidth : 0
+              border.color: Style.hoverBorderFor(root.foreground, root.accent)
+              Accessible.role: root.multiple ? Accessible.CheckBox : Accessible.ListItem
+              Accessible.name: optionText.text
+              Accessible.checkable: root.multiple
+              Accessible.checked: selected
+              Accessible.selected: selected
+              Accessible.onPressAction: root.commit(modelData)
+
+              Text {
+                id: optionText
+                textFormat: Text.PlainText
+                anchors.left: parent.left
+                anchors.right: marker.left
+                anchors.verticalCenter: parent.verticalCenter
+                anchors.leftMargin: Style.space(10)
+                anchors.rightMargin: Style.space(6)
+                text: root.optionLabel(optionRow.modelData)
+                color: optionRow.action ? root.accent : root.foreground
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.body
+                font.bold: optionRow.selected
+                elide: Text.ElideRight
+              }
+
+              Text {
+                id: marker
+                textFormat: Text.PlainText
+                anchors.right: parent.right
+                anchors.rightMargin: Style.space(8)
+                anchors.verticalCenter: parent.verticalCenter
+                width: Style.space(16)
+                horizontalAlignment: Text.AlignHCenter
+                text: optionRow.selected ? "✓" : (root.multiple ? "□" : (optionRow.action ? "↵" : ""))
+                color: optionRow.selected ? Style.selectedStateColor(root.foreground, root.accent)
+                  : Qt.darker(root.foreground, 1.5)
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.body
+              }
+
+              TapHandler {
+                cursorShape: Qt.PointingHandCursor
+                onTapped: {
+                  list.currentIndex = optionRow.index
+                  root.commit(optionRow.modelData)
+                }
+              }
+              PanelToolTip {
+                visible: hot && !list.keyboardNavigating && optionText.truncated && !list.moving
+                text: optionText.text
               }
             }
           }

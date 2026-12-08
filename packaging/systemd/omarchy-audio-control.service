@@ -1,11 +1,12 @@
 [Unit]
 Description=Advanced Audio Control backend
-Documentation=https://github.com/ssupt/omarchy-audio-control
+Documentation=https://github.com/luoshuu/omarchy-audio-control
 Requires=omarchy-audio-control.socket
 After=omarchy-audio-control.socket pipewire.service pipewire-pulse.service wireplumber.service
 
 [Service]
 Type=simple
+UMask=0077
 ExecStart="%h/.local/libexec/omarchy-audio-control/current/omarchy-audio-service"
 TimeoutStopSec=130
 RuntimeDirectory=omarchy-audio-control

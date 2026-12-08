@@ -33,7 +33,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: basecamp/omarchy
-          ref: 7be59e1f4b7451d352d4673c560168290792590f # quattro, 2026-08-16
+          ref: b83d3df0840504299d3099ebf391eb8110527edd # Qualify shell palette references for Qt 6.12
           path: omarchy
           sparse-checkout: bin/omarchy-plugin-validate
           sparse-checkout-cone-mode: false
@@ -46,7 +46,9 @@ jobs:
           rustup default "${{ matrix.rust }}"
 
       - name: Run test suite
-        run: ./plugin/test/all
+        run: |
+          python3 -m py_compile plugin/packaging/*.py
+          ./plugin/test/all
 
       - name: Check bundled release consistency when present
         run: |
@@ -101,6 +103,12 @@ jobs:
           python test/integration/lifecycle.py backend/target/debug/omarchy-audio-service
           python test/integration/release.py backend/target/debug/omarchy-audio-service
           python test/integration/packaging.py backend/target/debug/omarchy-audio-service
+          if test -x bin/omarchy-audio-service && test -f backend-release.json; then
+            python packaging/build-release.py --check .
+            python test/integration/lifecycle.py bin/omarchy-audio-service
+            python test/integration/release.py bin/omarchy-audio-service
+            python test/integration/runtime.py bin/omarchy-audio-service
+          fi
           python packaging/build-release.py --output "$RUNNER_TEMP/audio-upgrade-candidate" --binary backend/target/debug/omarchy-audio-service
           python test/integration/native_startup.py "$RUNNER_TEMP/audio-upgrade-candidate"
           python "$RUNNER_TEMP/audio-upgrade-candidate/test/integration/runtime.py" "$RUNNER_TEMP/audio-upgrade-candidate/bin/omarchy-audio-service"
@@ -143,12 +151,19 @@ jobs:
           python3 test/integration/lifecycle.py "$RUNNER_TEMP/audio-plugin/bin/omarchy-audio-service"
           python3 test/integration/release.py "$RUNNER_TEMP/audio-plugin/bin/omarchy-audio-service"
           python3 test/integration/native_backend.py
-          tar -C "$RUNNER_TEMP/audio-plugin" -czf "$RUNNER_TEMP/omarchy-audio-control-linux-${{ matrix.arch }}.tar.gz" .
+          mv "$RUNNER_TEMP/audio-plugin" "$RUNNER_TEMP/omarchy-audio-control"
+          tar --sort=name --owner=0 --group=0 --numeric-owner -C "$RUNNER_TEMP" \
+            -czf "$RUNNER_TEMP/omarchy-audio-control-linux-${{ matrix.arch }}.tar.gz" \
+            omarchy-audio-control
+          (cd "$RUNNER_TEMP" && sha256sum "omarchy-audio-control-linux-${{ matrix.arch }}.tar.gz" \
+            > "omarchy-audio-control-linux-${{ matrix.arch }}.tar.gz.sha256")
       - name: Upload candidate for review
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: omarchy-audio-control-linux-${{ matrix.arch }}
-          path: ${{ runner.temp }}/omarchy-audio-control-linux-${{ matrix.arch }}.tar.gz
+          path: |
+            ${{ runner.temp }}/omarchy-audio-control-linux-${{ matrix.arch }}.tar.gz
+            ${{ runner.temp }}/omarchy-audio-control-linux-${{ matrix.arch }}.tar.gz.sha256
           if-no-files-found: error
           retention-days: 14
 

@@ -42,7 +42,7 @@ pub(super) fn read_route(object: spa::pod::Object) -> Option<Route> {
             (spa::sys::SPA_PARAM_ROUTE_props, Value::Object(props)) => {
                 let mut value = Audio::default();
                 read_properties(&mut value, props);
-                if !value.volumes.is_empty() {
+                if !value.volumes.is_empty() || value.muted.is_some() {
                     audio = Some(value);
                 }
             }

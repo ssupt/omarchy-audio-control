@@ -376,7 +376,7 @@ Column {
         required property var modelData
         width: parent.width
         text: (modelData.direction === "recording" ? "󰍬  " : "󰐊  ")
-          + modelData.labels.join("  →  ")
+          + modelData.labels.join(root.LayoutMirroring.enabled ? "  ←  " : "  →  ")
         color: root.foreground
         font.family: root.fontFamily
         font.pixelSize: Style.font.bodySmall

@@ -5,6 +5,8 @@ import json
 import fcntl
 import os
 from pathlib import Path
+import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -17,9 +19,18 @@ BINARY = Path(sys.argv[1]).resolve()
 
 
 def stop(process):
+    if process.stdout is not None:
+        try:
+            process.stdout.close()
+        except OSError:
+            pass
     if process.poll() is None:
         process.terminate()
-        process.wait(timeout=5)
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
 
 
 with tempfile.TemporaryDirectory(prefix='audio-routing-') as temporary, ExitStack() as cleanup:
@@ -150,6 +161,11 @@ with tempfile.TemporaryDirectory(prefix='audio-routing-') as temporary, ExitStac
                         '--properties=node.name=test_meter media.category=Monitor stream.monitor=true',
                         '/dev/null'])
         until(lambda: linked('test_follow', 'test_meter'))
+        for muted in (True, False):
+            assert client.request('audio.mute_all', dict(generation=client.state['generation'],
+                                                         muted=muted))['outcome'] == 'applied'
+            assert node('audio_test_output')['audio']['muted'] is muted
+            assert node('test_follow')['audio']['muted'] is False, 'Peak meter caused a per-app mute'
         old = identity('audio_test_output')
         assert select('audio_test_other_output', old)['outcome'] == 'applied'
         assert default('playback') == 'audio_test_other_output'
@@ -178,7 +194,7 @@ with tempfile.TemporaryDirectory(prefix='audio-routing-') as temporary, ExitStac
         rejected('route.set', dict(identity=identity('test_follow'), target=old, mode='default'), {'conflict'})
         assert route('test_pinned', 'audio_test_other_output', 'default')['outcome'] == 'applied'
         assert select('audio_test_output')['outcome'] == 'applied'
-        assert linked('test_follow', 'audio_test_output') and linked('test_pinned', 'audio_test_output')
+        until(lambda: linked('test_follow', 'audio_test_output') and linked('test_pinned', 'audio_test_output'))
         assert route('test_follow', 'audio_test_other_output')['outcome'] == 'applied'
         assert route('test_follow', 'audio_test_output', 'default')['outcome'] == 'applied'
         assert linked('test_follow', 'test_meter')
@@ -325,6 +341,23 @@ with tempfile.TemporaryDirectory(prefix='audio-routing-') as temporary, ExitStac
         assert route('test_follow', 'audio_test_output', 'default')['outcome'] == 'applied'
         print('PASS: invalid stores block audio changes; failed saves report applied defaults/routes without overwriting settings', flush=True)
 
+        for app, invalid_rules in [('test_corrupt_rules', '{broken'),
+                                   ('test_future_rules', '{"version":2,"appRules":[]}')]:
+            client.request('rules.set_app', dict(app=app, direction='playback', target='audio_test_other_output'))
+            saved_rules = rules.read_bytes()
+            rules.write_text(invalid_rules)
+            stale = client.wait_state(lambda s: 'rules' in s['storeErrors'])
+            assert any(r['app'] == app for r in stale['stores']['rules']['appRules'])
+            player = start_stream(app)
+            until(lambda: linked(app, 'audio_test_output'))
+            time.sleep(1.2)
+            assert linked(app, 'audio_test_output'), 'Applied a rule from the unreadable store'
+            rules.write_bytes(saved_rules)
+            client.wait_state(lambda s: 'rules' not in s['storeErrors'])
+            until(lambda: linked(app, 'audio_test_other_output'))
+            stop(player)
+        print('PASS: unreadable rules pause automatic routes until the same document is restored', flush=True)
+
         run('pw-metadata', '-n', 'sm-settings', '0', 'linking.allow-moving-streams', 'false', 'Spa:String:JSON')
         client.wait_state(lambda s: s['metadata']['sm-settings']['0:linking.allow-moving-streams']['value'] == 'false')
         rejected('route.set', dict(identity=identity('test_follow'), target=identity('audio_test_other_output'), mode='override'), {'unsupported'})
@@ -436,6 +469,102 @@ with tempfile.TemporaryDirectory(prefix='audio-routing-') as temporary, ExitStac
         client.wait_state(lambda s: all(n['name'] != 'test_pinned_tone' for n in s['nodes']))
         print('PASS: master mute silences pinned non-default microphones, preserves individual app mutes, and drives confirmed indicators', flush=True)
 
+        # A standby Bluetooth mic has no live controls, but an intentional
+        # recording link is what lets WirePlumber activate the headset profile.
+        autoswitch = 'bluetooth.autoswitch-to-headset-profile'
+        def set_autoswitch(enabled):
+            run('pw-metadata', '-n', 'sm-settings', '0', autoswitch, json.dumps(enabled), 'Spa:String:JSON')
+            client.wait_state(lambda s: s.get('policies', {}).get(autoswitch) is enabled)
+
+        # Set the initial policy before the device registers and schedules its
+        # first profile evaluation.
+        set_autoswitch(False)
+        # These silent loopbacks keep routing independent of the tone generators
+        # used by the preceding mute checks.
+        def silent_source(name, properties=''):
+            process = launch(['pw-loopback', '--capture-props=node.autoconnect=false',
+                              f'--playback-props=node.name={name} media.class=Audio/Source {properties}'])
+            client.wait_state(lambda s: any(n['name'] == name and n['state'] for n in s['nodes']))
+            return process
+
+        desk = 'audio_test_desk_loopback'
+        desk_loopback = silent_source(desk)
+        assert select(desk)['outcome'] == 'applied'
+        headset_fixture = work/'headset-device'
+        flags = shlex.split(run('pkg-config', '--cflags', '--libs', 'libpipewire-0.3'))
+        run('cc', str(ROOT/'test/fixtures/routed-device.c'), '-o', str(headset_fixture), *flags)
+        headset = launch([str(headset_fixture), str(work/'headset-control'), '--profiles', '--loopback'])
+        state = client.wait_state(lambda s: s.get('catalogReady') and any(c['bluetooth'] for c in s['profiles']))
+        card = next(c['identity']['id'] for c in state['profiles'] if c['bluetooth'])
+        mic = 'audio_test_headset_loopback'
+        loopback = silent_source(mic, f'bluez5.loopback=true device.id={card}')
+        listener = start_stream('test_headset_call', True)
+        until(lambda: linked('test_headset_call', desk))
+        standby = identity(mic)
+        rejected('route.set', dict(identity=identity('test_headset_call'), target=standby, mode='override'),
+                 {'invalid_target', 'unavailable'})
+        rejected('node.level', dict(identity=standby, volume=.2), {'unavailable'})
+        rejected('default.set', dict(identity=standby), {'invalid_target', 'unavailable'})
+        client.request('rules.set_app', dict(app='test_headset_call', direction='recording', target=mic))
+        set_autoswitch(True)
+        until(lambda: linked('test_headset_call', mic))
+        assert str(standby['id']) not in client.state['inputLoopbacks']
+        # Report the capture profile on the existing loopback after the link arrives.
+        headset.send_signal(signal.SIGUSR2)
+        serial = identity('test_headset_call')['serial']
+        client.wait_state(lambda s: not s['busy'] and s['routes']['recording'].get(serial)
+                          == {'target': standby['serial'], 'mode': 'override'})
+        stop(listener)
+        client.wait_state(lambda s: all(n['name'] != 'test_headset_call' for n in s['nodes']))
+        headset.send_signal(signal.SIGUSR2)
+        client.wait_state(lambda s: str(standby['id']) in s['recordingRouteLoopbacks']
+                          and str(standby['id']) not in s['inputLoopbacks'])
+        manual = start_stream('test_manual_headset', True)
+        until(lambda: linked('test_manual_headset', desk))
+        pending = client.send('route.set', dict(identity=identity('test_manual_headset'),
+                                                 target=standby, mode='override'))
+        until(lambda: linked('test_manual_headset', mic))
+        headset.send_signal(signal.SIGUSR2)
+        assert client.response(pending)['result']['outcome'] == 'applied'
+        stop(manual)
+        stop(loopback)
+        stop(headset)
+        stop(desk_loopback)
+        print('PASS: manual and saved recording routes can activate a standby headset microphone', flush=True)
+
+        output = 'audio_test_routed_output'
+        client.wait_state(lambda s: all(n['name'] != output for n in s['nodes']))
+        device = launch([str(headset_fixture), str(work/'output-control')])
+        client.wait_state(lambda s: s.get('catalogReady') and s['outputs']['availability'].get(output) is True)
+        hardware = identity(output)
+        assert select(output)['outcome'] == 'applied'
+        player_name = 'test_output_availability'
+        player = start_stream(player_name)
+        until(lambda: linked(player_name, output))
+        device.send_signal(signal.SIGWINCH)
+        client.wait_state(lambda s: s.get('catalogReady') and s['outputs']['availability'].get(output) is False)
+        assert identity(output) == hardware
+        until(lambda: linked(player_name, output))
+        for muted in (True, False):
+            assert client.request('node.level', dict(identity=hardware, muted=muted))['outcome'] == 'applied'
+            client.wait_state(lambda s: s['generation'] == hardware['generation'] and any(
+                n['id'] == hardware['id'] and n['serial'] == hardware['serial']
+                and n['audio']['muted'] is muted for n in s['nodes']))
+        assert select('audio_test_output', hardware)['outcome'] == 'applied'
+        until(lambda: linked(player_name, 'audio_test_output'))
+        rejected('default.set', dict(identity=hardware), {'invalid_target'})
+        rejected('route.set', dict(identity=identity(player_name), target=hardware, mode='override'), {'invalid_target'})
+        client.request('rules.set_app', dict(app=player_name, direction='playback', target=output))
+        time.sleep(1.2)
+        assert linked(player_name, 'audio_test_output'), 'Applied a rule to the disconnected output'
+        device.send_signal(signal.SIGWINCH)
+        client.wait_state(lambda s: s.get('catalogReady') and s['outputs']['availability'].get(output) is True)
+        assert identity(output) == hardware
+        until(lambda: linked(player_name, output))
+        stop(player)
+        stop(device)
+        print('PASS: unavailable outputs keep current mute and fallback controls, and saved routes resume when ports return', flush=True)
+
         # The real policy checks above cover user behavior. A second private
         # graph owns its metadata in PipeWire and keeps fixed links, allowing
         # deterministic partial-write and concurrent-client fault injection.
@@ -448,9 +577,45 @@ with tempfile.TemporaryDirectory(prefix='audio-routing-') as temporary, ExitStac
         fixture = (ROOT/'test/fixtures/pipewire.conf').read_text()
         fixture = fixture.replace('audio_test_playback', 'test_follow')
         sink_block = fixture[fixture.index('    { factory = adapter args = {'):fixture.index('    { factory = adapter args = {\n        factory.name = support.null-audio-sink\n        node.name = audio_test_input')]
-        config.write_text(fixture.rsplit(']',1)[0] + sink_block.replace('audio_test_output','audio_test_other_output') + sink_block.replace('audio_test_output','audio_test_third_output') + ']\n')
+        stream_block = fixture[fixture.rindex('    { factory = adapter args = {'):fixture.rindex(']')]
+        fallback_streams = ['test_master_owned', 'test_individually_muted', 'test_reclaimed_mute']
+        config.write_text(fixture.rsplit(']',1)[0]
+            + sink_block.replace('audio_test_output','audio_test_other_output')
+            + sink_block.replace('audio_test_output','audio_test_third_output')
+            + ''.join(stream_block.replace('test_follow', name) for name in fallback_streams) + ']\n')
         pw = launch(['pipewire', '-c', str(config)])
         client.wait_state(lambda s: s.get('graphReady') and s['generation'] != generation)
+
+        # With no downstream sink, master mute must use the stream's own mute control.
+        original_stream = identity('test_master_owned')
+        client.request('node.level', dict(identity=identity('test_individually_muted'), muted=True))
+        assert client.request('audio.mute_all', dict(generation=client.state['generation'], muted=True))['outcome'] == 'applied'
+        assert all(node(name)['audio']['muted'] for name in fallback_streams)
+        reclaimed = identity('test_reclaimed_mute')
+        run('pw-cli', 'set-param', str(reclaimed['id']), 'Props', '{ mute: false }')
+        client.wait_state(lambda s: any(n['id'] == reclaimed['id'] and n['audio']['muted'] is False
+                                        for n in s['nodes']))
+        client.request('node.level', dict(identity=reclaimed, muted=True))
+
+        client.close()
+        stop(backend)
+        backend = launch([str(BINARY)], dict(env, PATH=str(work/'empty-path')))
+        until(path.exists)
+        client = Client(path)
+        cleanup.callback(client.close)
+        client.request('state.subscribe')
+        client.wait_state(lambda s: s.get('graphReady'))
+        restored_stream = identity('test_master_owned')
+        assert restored_stream['generation'] != original_stream['generation']
+        assert restored_stream['serial'] == original_stream['serial']
+        assert client.request('audio.mute_all', dict(generation=client.state['generation'], muted=False, scope='inputs'))['outcome'] == 'applied'
+        assert node('test_master_owned')['audio']['muted'] is True
+        assert client.request('audio.mute_all', dict(generation=client.state['generation'], muted=False))['outcome'] == 'applied'
+        assert node('test_master_owned')['audio']['muted'] is False
+        assert node('test_individually_muted')['audio']['muted'] is True
+        assert node('test_reclaimed_mute')['audio']['muted'] is True
+        print('PASS: master unmute after backend restart restores only its own stream mutes', flush=True)
+
         for key in ('default.audio.sink', 'default.configured.audio.sink'):
             run('pw-metadata', '-n', 'default', '0', key, '{"name":"audio_test_other_output"}', 'Spa:String:JSON')
         run('pw-link', 'test_follow:monitor_FL', 'audio_test_other_output:playback_FL')

@@ -95,6 +95,7 @@ CursorSurface {
         implicitHeight: titleText.implicitHeight + Style.space(3)
           + deviceCodeText.implicitHeight
         text: root.aliasValue
+        maximumLength: 80
         placeholderText: "Custom name"
         color: root.foreground
         placeholderTextColor: Qt.darker(root.foreground, 1.8)
@@ -106,7 +107,7 @@ CursorSurface {
           color: "transparent"
           border.width: 1
           border.color: Commons.Color.accent
-          radius: 0
+          radius: Style.cornerRadius
         }
         onVisibleChanged: {
           if (!visible) return

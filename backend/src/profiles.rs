@@ -37,6 +37,25 @@ fn saved(graph: &Graph, node: &Node) -> Result<Saved> {
         node: node.clone(),
     })
 }
+fn saved_stream(graph: &Graph, node: &Node) -> Result<Saved> {
+    if node.serial.is_empty() || node.audio.muted.is_none() {
+        return Err(Failure::new("busy", "Audio stream state is updating"));
+    }
+    Ok(Saved {
+        identity: Identity {
+            generation: graph.generation.clone(),
+            id: node.id,
+            serial: node.serial.clone(),
+        },
+        node: node.clone(),
+    })
+}
+fn is_bluez_loopback(node: &Node) -> bool {
+    matches!(
+        node.properties.get("bluez5.loopback").map(String::as_str),
+        Some("true" | "1")
+    )
+}
 fn class(node: &Node) -> &str {
     node.properties
         .get("media.class")
@@ -66,7 +85,13 @@ fn endpoints(graph: &Graph, guard: &Guard) -> Result<Vec<Saved>> {
         .nodes
         .values()
         .filter(|n| {
-            n.properties.get("device.id").and_then(|v| v.parse().ok()) == Some(guard.identity.id)
+            let is_inactive_loopback = guard.profile.sources == 0
+                && class(n) == "Audio/Source"
+                && is_bluez_loopback(n)
+                && n.state != "Running";
+            !is_inactive_loopback
+                && n.properties.get("device.id").and_then(|v| v.parse().ok())
+                    == Some(guard.identity.id)
                 && matches!(class(n), "Audio/Sink" | "Audio/Source")
         })
         .collect();
@@ -88,8 +113,11 @@ fn streams(graph: &Graph, endpoints: &[Saved]) -> Result<Vec<Saved>> {
         .values()
         .filter(|n| {
             class(n) == "Stream/Output/Audio"
+                && n.properties.get("application.id").map(String::as_str)
+                    != Some("ssupt.audio-control")
                 && graph.links.values().any(|link| {
-                    link.output_node == n.id
+                    matches!(link.state.as_str(), "Active" | "Paused")
+                        && link.output_node == n.id
                         && endpoints
                             .iter()
                             .any(|e| class(&e.node) == "Audio/Sink" && e.node.id == link.input_node)
@@ -102,7 +130,10 @@ fn streams(graph: &Graph, endpoints: &[Saved]) -> Result<Vec<Saved>> {
             "Too many streams for a profile transition",
         ));
     }
-    streams.into_iter().map(|n| saved(graph, n)).collect()
+    streams
+        .into_iter()
+        .map(|n| saved_stream(graph, n))
+        .collect()
 }
 fn counts_ready(nodes: &[Saved], guard: &Guard) -> bool {
     [
@@ -117,8 +148,7 @@ fn counts_ready(nodes: &[Saved], guard: &Guard) -> bool {
                 class(&n.node) == class_name
                     && !(expected == 0
                         && class_name == "Audio/Source"
-                        && n.node.properties.get("bluez5.loopback").map(String::as_str)
-                            == Some("true"))
+                        && is_bluez_loopback(&n.node))
             })
             .count();
         if expected == 0 {
@@ -128,31 +158,48 @@ fn counts_ready(nodes: &[Saved], guard: &Guard) -> bool {
         }
     })
 }
-fn restore_patch(old: &[Saved], new: &Saved, index: usize) -> AudioPatch {
-    let same_direction: Vec<_> = old
-        .iter()
-        .filter(|n| class(&n.node) == class(&new.node))
-        .collect();
-    let source = same_direction
-        .iter()
-        .find(|n| n.node.name == new.node.name)
-        .copied()
-        .or_else(|| same_direction.get(index).copied());
-    let source = source.unwrap_or(new);
+fn restore_patch(source: &Saved, new: &Saved) -> AudioPatch {
     let volumes = if source.node.audio.volumes.is_empty() || new.node.audio.volumes.is_empty() {
         None
     } else if source.node.audio.volumes.len() == new.node.audio.volumes.len() {
         Some(source.node.audio.volumes.clone())
     } else {
-        Some(vec![
-            source.node.audio.volumes[0];
-            new.node.audio.volumes.len()
-        ])
+        let peak = source
+            .node
+            .audio
+            .volumes
+            .iter()
+            .copied()
+            .fold(0.0_f64, f64::max);
+        Some(vec![peak; new.node.audio.volumes.len()])
     };
     AudioPatch {
         muted: source.node.audio.muted,
         volumes,
     }
+}
+fn restore_patches<'a>(old: &[Saved], new: &'a [Saved]) -> Vec<(&'a Saved, AudioPatch)> {
+    let mut patches = vec![];
+    for direction in ["Audio/Sink", "Audio/Source"] {
+        let mut remaining: Vec<_> = old.iter().filter(|n| class(&n.node) == direction).collect();
+        let endpoints: Vec<_> = new.iter().filter(|n| class(&n.node) == direction).collect();
+        // Reserve every name match before pairing the remaining endpoints in graph order.
+        let exact: Vec<_> = endpoints
+            .iter()
+            .map(|node| {
+                remaining
+                    .iter()
+                    .position(|source| source.node.name == node.node.name)
+                    .map(|index| remaining.remove(index))
+            })
+            .collect();
+        let mut remaining = remaining.into_iter();
+        patches.extend(endpoints.into_iter().zip(exact).map(|(node, source)| {
+            let source = source.or_else(|| remaining.next()).unwrap_or(node);
+            (node, restore_patch(source, node))
+        }));
+    }
+    patches
 }
 struct Transition<'a> {
     native: &'a Handle,
@@ -227,6 +274,53 @@ impl<'a> Transition<'a> {
                 )
                 .await
                 .is_err()
+            {
+                complete = false;
+            }
+        }
+        complete
+    }
+    async fn restore_mutes_for_profile(&self, old: &[Saved], guard: &Guard) -> bool {
+        let graph = self.native.snapshot();
+        let Ok(identities) = live_endpoints(&graph, guard) else {
+            return self.restore_mutes(old).await;
+        };
+        let mut remaining: Vec<&Saved> = old.iter().collect();
+        let mut complete = true;
+        for identity in identities {
+            let Some(live) = graph.nodes.get(&identity.id) else {
+                continue;
+            };
+            let matched = remaining
+                .iter()
+                .position(|s| s.identity.id == identity.id && s.identity.serial == identity.serial)
+                .or_else(|| {
+                    remaining.iter().position(|s| {
+                        class(&s.node) == class(live)
+                            && !s.node.name.is_empty()
+                            && s.node.name == live.name
+                    })
+                })
+                .map(|index| remaining.remove(index));
+            let Some(source) = matched else {
+                continue;
+            };
+            if live.audio.muted == source.node.audio.muted {
+                continue;
+            }
+            if Instant::now() >= self.deadline
+                || self
+                    .native
+                    .patch_guarded(
+                        identity,
+                        AudioPatch {
+                            muted: source.node.audio.muted,
+                            volumes: None,
+                        },
+                        Some(guard.clone()),
+                    )
+                    .await
+                    .is_err()
             {
                 complete = false;
             }
@@ -340,26 +434,18 @@ impl<'a> Transition<'a> {
     }
     async fn restore(&self, old: &[Saved], new: &[Saved], guard: &Guard) -> Result<()> {
         self.mute(new, guard).await?;
-        let mut patches = vec![];
-        for direction in ["Audio/Sink", "Audio/Source"] {
-            for (index, node) in new
-                .iter()
-                .filter(|n| class(&n.node) == direction)
-                .enumerate()
-            {
-                let patch = restore_patch(old, node, index);
-                if patch.volumes.is_some() {
-                    self.patch(
-                        node,
-                        AudioPatch {
-                            muted: Some(true),
-                            volumes: patch.volumes.clone(),
-                        },
-                        Some(guard),
-                    )
-                    .await?;
-                }
-                patches.push((node, patch));
+        let patches = restore_patches(old, new);
+        for (node, patch) in &patches {
+            if patch.volumes.is_some() {
+                self.patch(
+                    node,
+                    AudioPatch {
+                        muted: Some(true),
+                        volumes: patch.volumes.clone(),
+                    },
+                    Some(guard),
+                )
+                .await?;
             }
         }
         // Every endpoint's level is restored before any endpoint is unmuted.
@@ -502,7 +588,9 @@ pub async fn select(
             let recovery = if changed || error.outcome == "unknown" {
                 let rolled_back = cleanup.rollback(&selection, &old).await.is_ok();
                 if !rolled_back && selection.before.inspect(&native.snapshot()).is_ok() {
-                    let _ = cleanup.restore_mutes(&old).await;
+                    let _ = cleanup
+                        .restore_mutes_for_profile(&old, &selection.before)
+                        .await;
                 }
                 rolled_back
             } else {
@@ -535,8 +623,7 @@ pub async fn select(
         let profile = selection.after.profile.name;
         let saved = tokio::task::spawn_blocking(move || {
             storage.update(Kind::Preferences, |store| {
-                store["bluetoothProfiles"][address] = json!(profile);
-                Ok(())
+                crate::storage::upsert_bluetooth_profile(store, &address, &profile)
             })
         })
         .await;
@@ -579,21 +666,37 @@ mod tests {
     fn restore_matches_names_before_order_and_preserves_direction_and_channels() {
         let old = vec![
             node("speaker", "Audio/Sink", &[0.2, 0.3], false),
+            node("other-speaker", "Audio/Sink", &[0.9], true),
             node("mic-a", "Audio/Source", &[0.4], false),
             node("mic-b", "Audio/Source", &[0.7], true),
         ];
-        let new = node("mic-b", "Audio/Source", &[1., 1.], false);
-        let patch = restore_patch(&old, &new, 0);
-        assert_eq!(patch.volumes, Some(vec![0.7, 0.7]));
-        assert_eq!(patch.muted, Some(true));
-        let renamed = node("headphones", "Audio/Sink", &[1.], true);
-        let patch = restore_patch(&old, &renamed, 0);
-        assert_eq!(patch.volumes, Some(vec![0.2]));
-        assert_eq!(patch.muted, Some(false));
-        let extra = node("mic-c", "Audio/Source", &[0.6], true);
-        let patch = restore_patch(&old, &extra, 2);
-        assert_eq!(patch.volumes, Some(vec![0.6]));
-        assert_eq!(patch.muted, Some(true));
+        let new = vec![
+            node("mic-b", "Audio/Source", &[1., 1.], false),
+            node("mic-c", "Audio/Source", &[1.], true),
+            node("headphones", "Audio/Sink", &[1.], false),
+            node("speaker", "Audio/Sink", &[1.], true),
+            node("mic-d", "Audio/Source", &[0.6], true),
+        ];
+        let patches: Vec<_> = restore_patches(&old, &new)
+            .into_iter()
+            .map(|(node, patch)| {
+                (
+                    node.node.name.as_str(),
+                    patch.volumes.unwrap(),
+                    patch.muted.unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            patches,
+            vec![
+                ("headphones", vec![0.9], true),
+                ("speaker", vec![0.3], false),
+                ("mic-b", vec![0.7, 0.7], true),
+                ("mic-c", vec![0.4], false),
+                ("mic-d", vec![0.6], true),
+            ]
+        );
     }
     #[test]
     fn rollback_live_endpoints_include_nodes_with_out_of_range_volumes() {

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Prepare a backend for this CPU without changing the installed plugin."""
 import fcntl
+import hashlib
 import importlib.util
 import json
 import os
@@ -26,27 +27,69 @@ def release_tools(root):
     return module
 
 
-def matches(binary, target, machine, build_id, tools, cached=False):
+def matches(binary, target, machine, build_id, tools, cached=False, expected_sha256=None):
     try:
         descriptor = os.open(binary, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(descriptor, 'rb') as stream:
             metadata = os.fstat(stream.fileno())
             if not stat.S_ISREG(metadata.st_mode):
                 return False
-            if cached and (metadata.st_uid != os.getuid() or metadata.st_nlink != 1
-                           or metadata.st_mode & 0o022):
+            if metadata.st_mode & 0o022 or not (metadata.st_mode & 0o111):
+                return False
+            if cached and (metadata.st_uid != os.getuid() or metadata.st_nlink != 1):
                 return False
             header = stream.read(20)
-        # Never execute a foreign ELF (including via binfmt/QEMU).
-        if (len(header) != 20 or header[:6] != b'\x7fELF\x02\x01'
-                or struct.unpack_from('<H', header, 18)[0] != machine
-                or not os.access(binary, os.X_OK)):
+            if (len(header) != 20 or header[:6] != b'\x7fELF\x02\x01'
+                    or struct.unpack_from('<H', header, 18)[0] != machine):
+                return False
+            if expected_sha256 is not None:
+                digest = hashlib.sha256(header)
+                while chunk := stream.read(65536):
+                    digest.update(chunk)
+                if digest.hexdigest() != expected_sha256:
+                    return False
+        if not os.access(binary, os.X_OK):
             return False
         info = tools.inspect(binary)
         return (isinstance(info, dict) and info.get('buildId') == build_id and info.get('target') == target
                 and info.get('protocolVersion') == 1)
     except (OSError, ValueError, subprocess.SubprocessError):
         return False
+
+
+def bundled_sha256(root, target, build_id):
+    release_file = root / 'backend-release.json'
+    if not release_file.is_file() or release_file.is_symlink():
+        return None
+    try:
+        metadata = json.loads(release_file.read_text())
+    except (OSError, ValueError):
+        return None
+    if (isinstance(metadata, dict) and metadata.get('buildId') == build_id
+            and metadata.get('target') == target
+            and isinstance(metadata.get('sha256'), str)):
+        return metadata['sha256']
+    return None
+
+
+def prune_old_builds(cache, keep_build_id, keep_count=2):
+    entries = []
+    try:
+        for entry in cache.iterdir():
+            name = entry.name
+            if name == keep_build_id or len(name) != 64 or any(c not in '0123456789abcdef' for c in name):
+                continue
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            try:
+                entries.append((entry.stat().st_mtime, entry))
+            except OSError:
+                continue
+    except OSError:
+        return
+    entries.sort(reverse=True)
+    for _, stale in entries[max(0, keep_count - 1):]:
+        shutil.rmtree(stale, ignore_errors=True)
 
 
 def cache_directory(path, parents=False):
@@ -66,7 +109,8 @@ def prepare(root, machine=None, cache_home=None):
     tools = release_tools(root)
     build_id = tools.source_id(root)
     bundled = root/'bin/omarchy-audio-service'
-    if matches(bundled, target, elf_machine, build_id, tools):
+    expected_sha = bundled_sha256(root, target, build_id)
+    if matches(bundled, target, elf_machine, build_id, tools, expected_sha256=expected_sha):
         return bundled
     base = Path(cache_home or os.environ.get('XDG_CACHE_HOME') or Path.home()/'.cache')
     if not base.is_absolute():
@@ -122,10 +166,14 @@ def prepare(root, machine=None, cache_home=None):
             temporary.replace(cached)
         finally:
             temporary.unlink(missing_ok=True)
+        prune_old_builds(cache, build_id)
         return cached
 
 
 if __name__ == '__main__':
+    if len(sys.argv) < 2:
+        print('Usage: launch-backend.py <plugin-root> [args...]', file=sys.stderr)
+        raise SystemExit(2)
     try:
         root = Path(sys.argv[1]).resolve()
         arguments = sys.argv[2:]

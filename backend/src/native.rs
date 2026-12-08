@@ -17,6 +17,7 @@ use tokio::sync::{Semaphore, oneshot, watch};
 
 mod audio;
 pub mod catalog;
+mod default_output;
 mod device;
 use device::{OwnedDevice, refresh};
 pub mod metadata;
@@ -86,6 +87,8 @@ pub struct MetadataValue {
 pub struct Graph {
     #[serde(skip)]
     pub sequence: u64,
+    #[serde(skip)]
+    pub server_cookie: Option<u32>,
     pub version: String,
     pub generation: String,
     pub revision: u64,
@@ -142,10 +145,15 @@ struct Inner {
 impl Drop for Inner {
     fn drop(&mut self) {
         self.stopping.store(true, Ordering::Relaxed);
-        if let Some(sender) = self.sender.lock().unwrap().as_ref() {
+        if let Some(sender) = self
+            .sender
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
             let _ = sender.send(Message::Stop);
         }
-        if let Some(thread) = self.thread.lock().unwrap().take() {
+        if let Some(thread) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = thread.join();
         }
     }
@@ -172,7 +180,7 @@ impl Handle {
                 pw::init();
                 while !stopping.load(Ordering::Relaxed) {
                     let result = session(tx.clone(), sender.clone(), stopping.clone());
-                    *sender.lock().unwrap() = None;
+                    *sender.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     let mut disconnected = Graph {
                         sequence: next_graph_sequence(),
                         ..Graph::default()
@@ -189,7 +197,7 @@ impl Handle {
                     }
                 }
             })?;
-        *inner.thread.lock().unwrap() = Some(thread);
+        *inner.thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(thread);
         Ok(Self { inner, state })
     }
     pub fn subscribe(&self) -> watch::Receiver<Arc<Graph>> {
@@ -227,7 +235,7 @@ impl Handle {
             .inner
             .sender
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .clone()
             .ok_or_else(|| Failure::new("disconnected", "PipeWire is unavailable"))?;
         let mut state = self.subscribe();
@@ -317,7 +325,7 @@ fn copy_props(props: Option<&spa::utils::dict::DictRef>) -> Properties {
     props
         .into_iter()
         .flat_map(|p| p.iter())
-        .take(128)
+        .take(512)
         .filter(|(key, value)| key.len() <= 128 && value.len() <= 2048)
         .map(|(key, value)| (key.into(), value.into()))
         .collect()
@@ -334,7 +342,15 @@ fn publish(graph: &Rc<RefCell<Graph>>, tx: &watch::Sender<Arc<Graph>>) {
     let mut snapshot = graph.clone();
     for node in snapshot.nodes.values_mut() {
         if let Some((_, route)) = route_for(&graph, node) {
-            node.audio = route.audio.clone();
+            if route.audio.muted.is_some() {
+                node.audio.muted = route.audio.muted;
+            }
+            if !route.audio.volumes.is_empty() {
+                node.audio.volumes = route.audio.volumes.clone();
+            }
+            if !route.audio.channels.is_empty() {
+                node.audio.channels = route.audio.channels.clone();
+            }
         }
     }
     tx.send_replace(Arc::new(snapshot));
@@ -408,11 +424,16 @@ fn session(
         let proxies = Rc::downgrade(&proxies);
         let device_syncs = device_syncs.clone();
         let core = core.downgrade();
+        let loop_done = main_loop.downgrade();
         let loop_ = main_loop.downgrade();
         core.upgrade()
             .unwrap()
             .add_listener_local()
-            .info(move |info| info_graph.borrow_mut().version = info.version().to_owned())
+            .info(move |info| {
+                let mut graph = info_graph.borrow_mut();
+                graph.version = info.version().to_owned();
+                graph.server_cookie = Some(info.cookie());
+            })
             .done(move |id, seq| {
                 if id != pw::core::PW_ID_CORE {
                     return;
@@ -421,8 +442,14 @@ fn session(
                     if sync_round.get() == 0 {
                         sync_round.set(1);
                         if let Some(core) = core.upgrade() {
-                            if let Ok(seq) = core.sync(0) {
-                                initial.set(seq.raw());
+                            match core.sync(0) {
+                                Ok(seq) => initial.set(seq.raw()),
+                                Err(_) => {
+                                    if let Some(loop_) = loop_done.upgrade() {
+                                        loop_.quit();
+                                    }
+                                    return;
+                                }
                             }
                         }
                     } else {
@@ -447,7 +474,12 @@ fn session(
                         }
                     }
                     if let Some(core) = core.upgrade() {
-                        refresh(id, &proxies, &graph, &core, &device_syncs);
+                        if !refresh(id, &proxies, &graph, &core, &device_syncs) {
+                            if let Some(loop_) = loop_done.upgrade() {
+                                loop_.quit();
+                            }
+                            return;
+                        }
                     }
                     if sync_round.get() == 2
                         && graph
@@ -467,8 +499,19 @@ fn session(
             })
             .error(move |id, _, res, _| {
                 // Removed nodes can reject in-flight subscriptions with ENOENT
-                // on the core. Only a broken connection ends this session.
-                if id == pw::core::PW_ID_CORE && res == -libc::EPIPE {
+                // on the core. Fatal core transport/protocol errors end this session.
+                if id == pw::core::PW_ID_CORE
+                    && matches!(
+                        -res,
+                        libc::EPIPE
+                            | libc::ECONNRESET
+                            | libc::ECONNABORTED
+                            | libc::ENOTCONN
+                            | libc::ESHUTDOWN
+                            | libc::EIO
+                            | libc::EPROTO
+                    )
+                {
                     if let Some(loop_) = loop_.upgrade() {
                         loop_.quit();
                     }
@@ -485,6 +528,7 @@ fn session(
         let proxies_removed = proxies.clone();
         let tx_removed = tx.clone();
         let core = core.downgrade();
+        let loop_global = main_loop.downgrade();
         let device_syncs = device_syncs.clone();
         registry
             .upgrade()
@@ -498,6 +542,7 @@ fn session(
                 if graph_added.borrow().nodes.len()
                     + graph_added.borrow().devices.len()
                     + graph_added.borrow().links.len()
+                    + graph_added.borrow().metadata.len()
                     >= 8192
                 {
                     return;
@@ -522,8 +567,10 @@ fn session(
                             .add_listener_local()
                             .info(move |info| {
                                 if let Some(node) = g.borrow_mut().nodes.get_mut(&id) {
-                                    if info.change_mask().contains(pw::node::NodeChangeMask::PROPS)
-                                    {
+                                    let change_mask = pw::node::NodeChangeMask::from_bits_truncate(
+                                        info.as_raw().change_mask,
+                                    );
+                                    if change_mask.contains(pw::node::NodeChangeMask::PROPS) {
                                         if info.props().is_some() {
                                             update_node(node, copy_props(info.props()));
                                         }
@@ -637,7 +684,12 @@ fn session(
                         let g = graph_added.clone();
                         let t = tx_added.clone();
                         let p = Rc::downgrade(&proxies_added);
-                        let c = core.upgrade().unwrap().downgrade();
+                        let Some(c) = core.upgrade().map(|c| c.downgrade()) else {
+                            return;
+                        };
+                        let Some(loop_dev) = loop_global.upgrade().map(|l| l.downgrade()) else {
+                            return;
+                        };
                         let completions = device_syncs.clone();
                         let listener = device
                             .add_listener_local()
@@ -652,7 +704,12 @@ fn session(
                                     device.info(snapshot, info);
                                 }
                                 if let Some(core) = c.upgrade() {
-                                    refresh(id, &proxies, &g, &core, &completions);
+                                    if !refresh(id, &proxies, &g, &core, &completions) {
+                                        if let Some(loop_) = loop_dev.upgrade() {
+                                            loop_.quit();
+                                        }
+                                        return;
+                                    }
                                 }
                                 publish(&g, &t);
                             })
@@ -745,15 +802,18 @@ fn session(
                 }
             }
             Message::Metadata(command) => {
-                let result = command
-                    .batch
-                    .apply(&graph.borrow(), &proxies.borrow())
-                    .and_then(|()| {
-                        core.upgrade()
-                            .ok_or_else(|| Failure::unknown("Audio server disconnected"))?
-                            .sync(0)
-                            .map_err(|_| Failure::unknown("Audio server disconnected"))
-                    });
+                let result = (|| {
+                    command.batch.apply(&graph.borrow(), &proxies.borrow())?;
+                    let core = core
+                        .upgrade()
+                        .ok_or_else(|| Failure::unknown("Audio server disconnected"))?;
+                    core.sync(0).map_err(|_| {
+                        if let Some(loop_) = loop_weak.upgrade() {
+                            loop_.quit();
+                        }
+                        Failure::unknown("Audio server disconnected")
+                    })
+                })();
                 match result {
                     Ok(seq) => {
                         pending.borrow_mut().insert(seq.raw(), command.completion);
@@ -764,15 +824,18 @@ fn session(
                 }
             }
             Message::Port(command) => {
-                let result = command
-                    .change
-                    .apply(&graph.borrow(), &proxies.borrow())
-                    .and_then(|()| {
-                        core.upgrade()
-                            .ok_or_else(|| Failure::unknown("Audio server disconnected"))?
-                            .sync(0)
-                            .map_err(|_| Failure::unknown("Audio server disconnected"))
-                    });
+                let result = (|| {
+                    command.change.apply(&graph.borrow(), &proxies.borrow())?;
+                    let core = core
+                        .upgrade()
+                        .ok_or_else(|| Failure::unknown("Audio server disconnected"))?;
+                    core.sync(0).map_err(|_| {
+                        if let Some(loop_) = loop_weak.upgrade() {
+                            loop_.quit();
+                        }
+                        Failure::unknown("Audio server disconnected")
+                    })
+                })();
                 match result {
                     Ok(seq) => {
                         pending.borrow_mut().insert(seq.raw(), command.completion);
@@ -783,15 +846,18 @@ fn session(
                 }
             }
             Message::Profile(command) => {
-                let result = command
-                    .change
-                    .apply(&graph.borrow(), &proxies.borrow())
-                    .and_then(|()| {
-                        core.upgrade()
-                            .ok_or_else(|| Failure::unknown("Audio server disconnected"))?
-                            .sync(0)
-                            .map_err(|_| Failure::unknown("Audio server disconnected"))
-                    });
+                let result = (|| {
+                    let _ = command.change.apply(&graph.borrow(), &proxies.borrow())?;
+                    let core = core
+                        .upgrade()
+                        .ok_or_else(|| Failure::unknown("Audio server disconnected"))?;
+                    core.sync(0).map_err(|_| {
+                        if let Some(loop_) = loop_weak.upgrade() {
+                            loop_.quit();
+                        }
+                        Failure::unknown("Audio server disconnected")
+                    })
+                })();
                 match result {
                     Ok(seq) => {
                         pending.borrow_mut().insert(seq.raw(), command.completion);
@@ -803,46 +869,53 @@ fn session(
             }
             Message::Patch(command) => {
                 let result = (|| {
-                    validate_identity(&graph.borrow(), &command.identity)?;
-                    validate_patch(&command.patch)?;
-                    let graph = graph.borrow();
-                    let node = validate_identity(&graph, &command.identity)?;
-                    if let Some(guard) = &command.guard {
-                        guard.inspect(&graph)?;
-                    }
-                    if node
-                        .properties
-                        .get("device.id")
-                        .and_then(|id| id.parse::<u32>().ok())
-                        .and_then(|id| graph.devices.get(&id))
-                        .is_some_and(|device| device.param_request.is_some())
                     {
-                        return Err(Failure::new("busy", "Audio route is updating"));
-                    }
-                    let route = route_for(&graph, node);
-                    let data = patch_pod(&command.patch, route.map(|(_, route)| route))?;
-                    let pod = spa::pod::Pod::from_bytes(&data).ok_or_else(|| {
-                        Failure::new("encoding_error", "Invalid audio properties")
-                    })?;
-                    let proxies = proxies.borrow();
-                    if let Some((device_id, _)) = route {
-                        let device = proxies.devices.get(&device_id).ok_or_else(|| {
-                            Failure::new("stale_node", "Audio device disappeared")
+                        validate_identity(&graph.borrow(), &command.identity)?;
+                        validate_patch(&command.patch)?;
+                        let graph = graph.borrow();
+                        let node = validate_identity(&graph, &command.identity)?;
+                        if let Some(guard) = &command.guard {
+                            guard.inspect(&graph)?;
+                        }
+                        if node
+                            .properties
+                            .get("device.id")
+                            .and_then(|id| id.parse::<u32>().ok())
+                            .and_then(|id| graph.devices.get(&id))
+                            .is_some_and(|device| device.param_request.is_some())
+                        {
+                            return Err(Failure::new("busy", "Audio route is updating"));
+                        }
+                        let route = route_for(&graph, node);
+                        let data = patch_pod(&command.patch, route.map(|(_, route)| route))?;
+                        let pod = spa::pod::Pod::from_bytes(&data).ok_or_else(|| {
+                            Failure::new("encoding_error", "Invalid audio properties")
                         })?;
-                        device
-                            .device
-                            .set_param(spa::param::ParamType::Route, 0, pod);
-                    } else {
-                        let node = proxies
-                            .nodes
-                            .get(&command.identity.id)
-                            .ok_or_else(|| Failure::new("stale_node", "Audio node disappeared"))?;
-                        node.node.set_param(spa::param::ParamType::Props, 0, pod);
+                        let proxies = proxies.borrow();
+                        if let Some((device_id, _)) = route {
+                            let device = proxies.devices.get(&device_id).ok_or_else(|| {
+                                Failure::new("stale_node", "Audio device disappeared")
+                            })?;
+                            device
+                                .device
+                                .set_param(spa::param::ParamType::Route, 0, pod);
+                        } else {
+                            let node =
+                                proxies.nodes.get(&command.identity.id).ok_or_else(|| {
+                                    Failure::new("stale_node", "Audio node disappeared")
+                                })?;
+                            node.node.set_param(spa::param::ParamType::Props, 0, pod);
+                        }
                     }
-                    core.upgrade()
-                        .ok_or_else(|| Failure::unknown("Audio server disconnected"))?
-                        .sync(0)
-                        .map_err(|_| Failure::unknown("Audio server disconnected"))
+                    let core = core
+                        .upgrade()
+                        .ok_or_else(|| Failure::unknown("Audio server disconnected"))?;
+                    core.sync(0).map_err(|_| {
+                        if let Some(loop_) = loop_weak.upgrade() {
+                            loop_.quit();
+                        }
+                        Failure::unknown("Audio server disconnected")
+                    })
                 })();
                 match result {
                     Ok(seq) => {
@@ -855,12 +928,14 @@ fn session(
             }
         })
     };
-    *sender.lock().unwrap() = Some(command_tx);
+    let _default_output_probe =
+        default_output::watch(main_loop.loop_(), &registry, graph.clone(), tx.clone());
+    *sender.lock().unwrap_or_else(|e| e.into_inner()) = Some(command_tx);
     publish(&graph, &tx);
     if !stopping.load(Ordering::Relaxed) {
         main_loop.run();
     }
-    *sender.lock().unwrap() = None;
+    *sender.lock().unwrap_or_else(|e| e.into_inner()) = None;
     Ok(())
 }
 

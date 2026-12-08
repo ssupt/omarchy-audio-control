@@ -7,6 +7,7 @@ pub mod launch;
 pub mod microphone;
 pub mod native;
 pub mod outputs;
+mod pcm;
 pub mod profiles;
 pub mod protocol;
 pub mod pulse;

@@ -34,7 +34,7 @@ function panel() {
     interactionErrorTimer: { restart() {}, stop() {} },
     audioService: {
       ready: true, busy: false, transactionBusy: false,
-      state: { generation: 'g', master: { hasOutput: true, hasInput: true, anyAudible: true, recordingActive: false, recordingMuted: false } },
+      snapshot: { generation: 'g', master: { hasOutput: true, hasInput: true, anyAudible: true, recordingActive: false, recordingMuted: false } },
       identityForNode(n) { return n && context.nodes.includes(n) ? { generation: 'g', id: n.id, serial: String(n.id) } : null },
       request(method, params, callback) { requests.push({ method, params, callback }) },
       changeNode(n, patch) { levels.push({ node: n, patch }); return context.nodes.includes(n) }
@@ -52,6 +52,8 @@ function panel() {
     ['var', 'masterState'],
     ['bool', 'activeRecordingMuted'],
     ['bool', 'anyAudible'],
+    ['bool', 'outputDevicesExpandable'],
+    ['bool', 'inputDevicesExpandable'],
     ['bool', 'outputDevicesCollapsed'],
     ['bool', 'inputDevicesCollapsed'],
     ['var', 'activeOutputRowNode'],
@@ -94,6 +96,48 @@ function panel() {
   assert(p.interactionError)
 }
 
+{
+  const { context: p, output, levels } = panel()
+  const dummy = node(9)
+  dummy.name = 'auto_null'
+  dummy.isSink = true
+  output.isSink = true
+  const identity = { generation: 'g', id: output.id, serial: String(output.id) }
+  const outputs = { volume: { source: identity, target: identity } }
+  p.nodes = [dummy, output]
+  p.sink = Model.outputDefaultNode(p.nodes, dummy, outputs)
+  p.volumeSink = Model.outputVolumeNode(p.nodes, p.sink, outputs)
+  assert.equal(p.sink, output)
+  assert.equal(p.volumeSink, output)
+  assert.equal(p.setOutputVolume(.55), .55)
+  assert.deepEqual(levels.map(change => change.node), [output])
+  p.sink = Model.outputDefaultNode(p.nodes, dummy, null)
+  p.volumeSink = p.sink
+  p.hasOutput = false
+  p.outputVolume = 0
+  assert.equal(p.sink, null)
+  assert.equal(p.outputVolumeName(0, false), 'Output unavailable')
+  assert.equal(p.setOutputVolume(.55), 0)
+  assert.equal(levels.length, 1)
+}
+
+{
+  const { context: p, input } = panel()
+  input.name = 'bluez_input.earbuds'
+  input.isSink = false
+  input.properties['bluez5.loopback'] = true
+  p.inputLoopbacks = {}
+  assert.equal(p.usableInputNode(input), false)
+  p.inputLoopbacks = { [input.id]: 'old-serial' }
+  assert.equal(p.usableInputNode(input), false)
+  p.inputLoopbacks = { [input.id]: String(input.id) }
+  assert.equal(p.usableInputNode(input), true)
+  p.inputLoopbacks = {}
+  assert.equal(p.usableInputNode(input), false)
+  delete input.properties['bluez5.loopback']
+  assert.equal(p.usableInputNode(input), true)
+}
+
 for (const action of ['toggleOutputMute', 'toggleInputMute', 'adjustVolume']) {
   const { context: p, levels } = panel()
   p.defaultOutputError = 'Preference was not saved'
@@ -132,7 +176,7 @@ for (const action of ['toggleOutputMute', 'toggleInputMute', 'adjustVolume']) {
   p.outputMuted = true
   p.recordingApplicationCount = 1
   p.activeRecordingLabels = ['Recorder']
-  p.audioService.state.master = {
+  p.audioService.snapshot.master = {
     hasOutput: true, hasInput: true, anyAudible: true,
     recordingActive: true, recordingMuted: false
   }
@@ -148,7 +192,7 @@ for (const action of ['toggleOutputMute', 'toggleInputMute', 'adjustVolume']) {
   assert.equal(requests[1].params.scope, 'inputs')
   requests[1].callback({ outcome: 'applied' }, null)
   assert.equal(p.masterMutePending, false)
-  p.audioService.state.master = {
+  p.audioService.snapshot.master = {
     hasOutput: true, hasInput: true, anyAudible: false,
     recordingActive: true, recordingMuted: true
   }
@@ -171,8 +215,8 @@ for (const action of ['toggleOutputMute', 'toggleInputMute', 'adjustVolume']) {
   const output = node(1)
   const sent = [], acknowledged = []
   const serviceContext = {
-    Model, Protocol, ready: false, error: '', lastLevelError: '', state: {}, transactionBusy: false,
-    inFlightNodeChanges: {}, pendingNodeChanges: {}, activeTransactions: 0, nodeChangeEpoch: 0, client: null
+    Model, Protocol, ready: false, error: '', lastLevelError: '', snapshot: {}, transactionBusy: false,
+    inFlightNodeChanges: {}, pendingNodeChanges: {}, activeTransactions: 0, nodeChangeEpoch: 0, resetEpoch: 0, client: null
   }
   serviceContext.root = serviceContext
   vm.createContext(serviceContext)
@@ -185,7 +229,7 @@ for (const action of ['toggleOutputMute', 'toggleInputMute', 'adjustVolume']) {
       serviceContext.ready = value
       if (!value) serviceContext.clearNodeChanges()
     },
-    state: value => { serviceContext.state = value },
+    state: value => { serviceContext.snapshot = value },
     capacity: () => serviceContext.flushNodeChanges(),
     fault: message => { throw new Error('Unexpected protocol fault: ' + message) }
   })
@@ -222,6 +266,22 @@ for (const action of ['toggleOutputMute', 'toggleInputMute', 'adjustVolume']) {
   p.setOutputVolume(1.0) // release
   assert.equal(sent.filter(r => r.method === 'node.level').length, 1,
     'In-flight slider moves must coalesce instead of flooding the protocol queue')
+  // Opening Devices or checking its supported formats while a slider write is
+  // in flight must preserve the queued release position.
+  const pcm = { Model, service: serviceContext, active: true, available: true,
+    busy: false, loading: false, servicePcmBusy: false, saved: {}, probed: {}, pendingResets: [] }
+  pcm.root = pcm
+  vm.createContext(pcm)
+  const pcmSource = fs.readFileSync(require.resolve('../qml/devices/AudioPcmController.qml'), 'utf8')
+  for (const match of pcmSource.matchAll(/^  function \w+\([^\n]*\) \{[\s\S]*?^  \}/gm))
+    vm.runInContext(match[0], pcm)
+  pcm.read()
+  assert.equal(sent.at(-1).method, 'pcm.read')
+  const pcmDevice = { name: 'alsa_output.test', identity: { generation: 'g1', id: 1, serial: '1' } }
+  reply(sent.at(-1), { overrides: {}, pendingResets: [pcmDevice.name] })
+  pcm.choose(pcmDevice, 'probe')
+  assert.equal(sent.at(-1).method, 'pcm.probe')
+  reply(sent.at(-1), [])
   while (sent.some(r => r.method === 'node.level' && !r._done)) {
     const next = sent.find(r => r.method === 'node.level' && !r._done)
     next._done = true
@@ -229,6 +289,16 @@ for (const action of ['toggleOutputMute', 'toggleInputMute', 'adjustVolume']) {
   }
   assert.equal(acknowledged.at(-1), 1.0, 'Final acknowledged level must match released 100% position')
   assert.equal(serviceContext.error, '')
+
+  // Auto remains actionable after a previous reset removed the override but failed to restart.
+  assert.equal(pcm.resetPending(pcmDevice), true)
+  pcm.choose(pcmDevice, 'auto')
+  assert.equal(sent.at(-1).method, 'pcm.set')
+  assert.equal(sent.at(-1).params.mode, null)
+  reply(sent.at(-1), { outcome: 'applied' })
+  assert.equal(sent.at(-1).method, 'pcm.read')
+  reply(sent.at(-1), { overrides: {}, pendingResets: [] })
+  assert.equal(pcm.resetPending(pcmDevice), false)
 
   // Now saturate all 32 pending slots with other requests before dragging down to 25%.
   const fillers = []
@@ -348,7 +418,7 @@ for (const action of ['toggleOutputMute', 'toggleInputMute', 'adjustVolume']) {
     peakMonitor: { peak: 0 },
     service: {
       ready: true,
-      state: { microphone: { owner: 'mic-test-owner', state: 'idle', error: '' } },
+      snapshot: { microphone: { owner: 'mic-test-owner', state: 'idle', error: '' } },
       identityForNode(n) { return n === input ? { generation: 'g1', id: 2, serial: '2' } : null },
       request(method, params, callback) { requests.push({ method, params, callback }); return 'r' + requests.length }
     }
@@ -373,7 +443,7 @@ for (const action of ['toggleOutputMute', 'toggleInputMute', 'adjustVolume']) {
   assert.equal(mic.pending, true)
   assert.equal(requests.length, 1)
   assert.equal(requests[0].method, 'microphone.start')
-  mic.service.state.microphone = { owner: 'mic-test-owner', state: 'starting', error: '' }
+  mic.service.snapshot.microphone = { owner: 'mic-test-owner', state: 'starting', error: '' }
   assert.equal(mic.testState, 'starting')
 
   // Clicking Cancel while pending is still true must dispatch microphone.stop.
@@ -390,7 +460,7 @@ for (const action of ['toggleOutputMute', 'toggleInputMute', 'adjustVolume']) {
   // Start request returning cancelled must clear pending and leave no user-facing error.
   requests[1].callback({ stopping: true }, null)
   requests[0].callback(null, { code: 'cancelled', message: 'Microphone test was cancelled before starting' })
-  mic.service.state.microphone = { owner: 'mic-test-owner', state: 'idle', error: '' }
+  mic.service.snapshot.microphone = { owner: 'mic-test-owner', state: 'idle', error: '' }
   assert.equal(mic.pending, false)
   assert.equal(mic.testState, 'idle')
   assert.equal(mic.error, '')
@@ -441,6 +511,7 @@ for (const action of ['toggleOutputMute', 'toggleInputMute', 'adjustVolume']) {
   p.compactDevices = true
   p.outputDevicesExpanded = false
   p.inputDevicesExpanded = false
+  p.sink = speakers
   p.displayAudioSinks = [speakers]
   p.displayAudioSources = [internalMic]
   assert.equal(p.outputDevicesCollapsed, true)
@@ -456,6 +527,27 @@ for (const action of ['toggleOutputMute', 'toggleInputMute', 'adjustVolume']) {
   p.inputDevicesExpanded = true
   assert.equal(p.outputDevicesCollapsed, true)
   assert.equal(p.inputDevicesCollapsed, true)
+
+  // A single visible alternative still supports opening and selecting by keyboard.
+  p.outputDevicesExpanded = false
+  p.inputDevicesExpanded = false
+  p.displayAudioSinks = [headphones]
+  p.displayAudioSources = [usbMic]
+  const selections = []
+  p.setDefaultSink = node => selections.push(node)
+  p.setDefaultSource = node => selections.push(node)
+  for (const section of ['output', 'input']) {
+    assert.equal(p.sectionCount(section), 1)
+    p.focusSection = section
+    p.selectedIndex = 0
+    p.activateCursor()
+    assert.equal(p[section + 'DevicesCollapsed'], false)
+    assert.equal(p[section + 'DevicesExpanded'], true)
+    assert.equal(p.selectedIndex, 0)
+    p.activateCursor()
+    assert.equal(p[section + 'DevicesCollapsed'], true)
+  }
+  assert.deepEqual(selections, [headphones, usbMic])
 }
 
 {

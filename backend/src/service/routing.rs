@@ -70,7 +70,7 @@ impl Service {
             .nodes
             .get(&params.id)
             .ok_or_else(|| Failure::new("unavailable", "Audio endpoint disappeared"))?;
-        if target.name != params.name || routing::endpoint_direction(target) != Some(direction) {
+        if target.name != params.name || !routing::endpoint_available(&graph, target, direction) {
             return Err(Failure::new(
                 "conflict",
                 "Audio endpoint changed before selection",
@@ -80,10 +80,10 @@ impl Service {
         if !params.previous.is_empty() && current.as_deref() != Some(&params.previous) {
             return Err(Failure::new("conflict", "The default audio device changed"));
         }
-        let mut previous = graph
-            .nodes
-            .values()
-            .filter(|node| Some(node.name.as_str()) == current.as_deref());
+        let mut previous = graph.nodes.values().filter(|node| {
+            routing::endpoint_direction(node) == Some(direction)
+                && Some(node.name.as_str()) == current.as_deref()
+        });
         let previous = previous.next().map(|node| routing::identity(&graph, node));
         // defaults::select also checks this after acquiring its preference lock.
         defaults::select(
@@ -107,7 +107,7 @@ impl Service {
         let app = crate::automation::app(stream);
         let direction = routing::stream_direction(stream)
             .ok_or_else(|| Failure::new("invalid_target", "Node is not an application stream"))?;
-        let target = routing::endpoint(&graph, &params.target, direction)?
+        let target = routing::route_endpoint(&graph, &params.target, direction, params.mode)?
             .name
             .clone();
         let storage = self.storage.clone().ok_or_else(|| {
@@ -134,6 +134,16 @@ impl Service {
             });
         routing::set(native, &params).await?;
         if previous_rule.is_some() || had_pending {
+            let post_graph = native.snapshot();
+            let has_pinned_siblings = params.mode == routing::Mode::Default
+                && previous_rule.is_some()
+                && post_graph.nodes.values().any(|n| {
+                    n.id != params.identity.id
+                        && routing::stream_direction(n) == Some(direction)
+                        && !n.serial.is_empty()
+                        && crate::automation::app(n) == app
+                        && routing::explicit(&post_graph, n).unwrap_or(false)
+                });
             let saved = tokio::task::spawn_blocking(move || {
                 storage.update(Kind::Rules, |store| {
                     if let Some(previous_rule) = previous_rule {
@@ -157,7 +167,12 @@ impl Service {
                             rule["target"] = json!(target);
                         }
                     }
-                    crate::storage::set_pending_default(store, &app, direction.name(), false);
+                    crate::storage::set_pending_default(
+                        store,
+                        &app,
+                        direction.name(),
+                        has_pinned_siblings,
+                    );
                     Ok(())
                 })
             })
@@ -198,24 +213,8 @@ impl Service {
         })?;
         let app_for_delete = app.clone();
         let writer = storage.clone();
-        let had_rule = tokio::task::spawn_blocking(move || {
-            let mut existed = false;
-            writer.update(Kind::Rules, |store| {
-                let rules = store["appRules"].as_array_mut().unwrap();
-                let before = rules.len();
-                rules.retain(|r| r["app"] != app_for_delete || r["direction"] != direction.name());
-                existed = rules.len() != before;
-                if existed {
-                    crate::storage::set_pending_default(
-                        store,
-                        &app_for_delete,
-                        direction.name(),
-                        true,
-                    );
-                }
-                Ok(())
-            })?;
-            Ok::<_, Failure>(existed)
+        let (_, had_rule) = tokio::task::spawn_blocking(move || {
+            writer.delete_app_rule(&app_for_delete, direction.name())
         })
         .await
         .map_err(|_| Failure::unknown("Store operation stopped unexpectedly"))??;
@@ -224,7 +223,7 @@ impl Service {
         if graph.ready && graph.connected {
             let default_target = routing::default_name(&graph, direction).and_then(|name| {
                 let mut matches = graph.nodes.values().filter(|n| {
-                    routing::endpoint_direction(n) == Some(direction)
+                    routing::endpoint_available(&graph, n, direction)
                         && n.name == name
                         && !n.serial.is_empty()
                 });

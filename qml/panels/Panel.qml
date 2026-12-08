@@ -1,7 +1,6 @@
 import QtQuick
 import QtQuick.Controls
 import Quickshell
-import Quickshell.Io
 import Quickshell.Services.Mpris
 import Quickshell.Services.Pipewire
 import qs.Ui
@@ -21,11 +20,43 @@ Panel {
   AudioRuntime { id: runtime }
 
   property var service: null
+  property var registeredAudioService: null
   readonly property var audioService: service ? service : bar && bar.shell
     ? bar.shell.serviceFor("ssupt.audio-control") : null
+  readonly property bool activeMonitor: !!bar && bar.activeMonitor === true
+  function toggleQuickMixer() {
+    root.toggle()
+    return true
+  }
+  function syncQuickPanelRegistration() {
+    if (registeredAudioService && registeredAudioService !== audioService
+        && typeof registeredAudioService.unregisterQuickPanel === "function")
+      registeredAudioService.unregisterQuickPanel(root)
+    registeredAudioService = audioService
+    if (registeredAudioService && typeof registeredAudioService.registerQuickPanel === "function")
+      registeredAudioService.registerQuickPanel(root)
+  }
+  onAudioServiceChanged: syncQuickPanelRegistration()
+  Component.onCompleted: syncQuickPanelRegistration()
+  Component.onDestruction: {
+    if (registeredAudioService && typeof registeredAudioService.unregisterQuickPanel === "function")
+      registeredAudioService.unregisterQuickPanel(root)
+    registeredAudioService = null
+  }
+  Connections {
+    target: root.audioService
+    function onReadyChanged() {
+      if (!root.audioService || !root.audioService.ready) {
+        root.cachedAudioSinks = []
+        root.cachedAudioSources = []
+      }
+    }
+  }
   readonly property var nodes: Pipewire.nodes ? Pipewire.nodes.values : []
-  readonly property var sink: Pipewire.defaultAudioSink
+  readonly property var outputState: audioService && audioService.ready ? audioService.outputs : null
+  readonly property var sink: Model.outputDefaultNode(nodes, Pipewire.defaultAudioSink, outputState)
   readonly property var rawSource: Pipewire.defaultAudioSource
+  readonly property var inputLoopbacks: audioService && audioService.ready ? audioService.inputLoopbacks : null
   // PipeWire permits a sink monitor to be the default source. Treating that
   // loopback node as a microphone would expose the wrong mute/level controls
   // and produce misleading capture state in the panel.
@@ -41,13 +72,6 @@ Panel {
       root.streamRouteSetError = "Application route changed, but its saved rule could not be updated"
     }
   }
-  AudioOutputGroupsController {
-    service: root.audioService
-    id: outputGroups
-    // A degraded group that is still the default must first move its
-    // following streams to a surviving member. Reconciliation can safely
-    // unload the virtual sink after that transactional default change ends.
-  }
   readonly property var mprisPlayers: Mpris.players ? Mpris.players.values : []
   readonly property var appLibrary: bar && bar.shell ? bar.shell.appLibrary : null
   readonly property var mediaService: bar && bar.shell
@@ -58,6 +82,7 @@ Panel {
   readonly property bool audioPreferencesLoaded: !!audioService && audioService.ready && !!audioService.stores.preferences
   readonly property bool outputOverdrive: !!audioService && !!audioService.stores.settings && audioService.stores.settings.outputOverdrive === true
   readonly property bool audioControlSettingsLoaded: !!audioService && audioService.ready && !!audioService.stores.settings
+  onAudioControlSettingsLoadedChanged: if (audioControlSettingsLoaded) enforceOutputVolumeLimit()
   readonly property var audioScenes: audioService && audioService.stores.scenes ? audioService.stores.scenes.scenes : []
   readonly property bool audioScenesLoaded: !!audioService && audioService.ready && !!audioService.stores.scenes
   readonly property var audioRules: rulesStore.rules
@@ -79,15 +104,7 @@ Panel {
     ? audioService.outputs.availability || ({}) : ({})
 
   function usableInputNode(node) {
-    try {
-      return !!node && node.ready === true && !!node.audio
-        && node.isStream !== true && node.isSink !== true
-        && Model.nodeName(node) !== "" && Model.isAudioSource(node)
-        && !Model.isMonitorSource(node)
-        && !Model.isInternalAudioNode(Model.nodeName(node), Model.nodeProps(node))
-    } catch (_error) {
-      return false
-    }
+    return Model.usableInputNode(node, inputLoopbacks)
   }
 
   property var cachedAudioSinks: []
@@ -139,7 +156,7 @@ Panel {
 
   readonly property var cachedVisibleAudioSinks: cachedAudioSinks.filter(function(node) {
     var name = Model.nodeName(node)
-    return name !== "" && outputSinkRouteAvailable(node) && !deviceHidden(name)
+    return name !== "" && mutableAudioNode(node) && outputSinkRouteAvailable(node) && !deviceHidden(name)
   })
   readonly property var cachedVisibleAudioSources: cachedAudioSources.filter(function(node) {
     var name = Model.nodeName(node)
@@ -153,7 +170,9 @@ Panel {
   readonly property var routingSinks: candidateSinks.filter(function(node) {
     return root.outputSinkRouteAvailable(node)
   })
-  readonly property var routingSources: candidateSources
+  readonly property var routingSources: rulesStore.routeSources.filter(function(node) {
+    return !root.deviceHidden(Model.nodeName(node))
+  }).sort(Model.deviceSortComparator(audioRules.devices.favorites))
   readonly property string preferredOutputName: Model.preferredAudioNodeName(
     audioPreferences, "output", sink, audioSinks)
   readonly property string preferredInputName: Model.preferredAudioNodeName(
@@ -163,13 +182,17 @@ Panel {
   // one picker row naming the current device until it is opened.
   readonly property bool compactDevices: !!audioService && !!audioService.stores
     && !!audioService.stores.settings && audioService.stores.settings.compactDevices === true
+  readonly property bool wheelAdjustsSliders: !!audioService && !!audioService.stores
+    && !!audioService.stores.settings && audioService.stores.settings.wheelAdjustsSliders === true
   property bool outputDevicesExpanded: false
   property bool inputDevicesExpanded: false
+  readonly property bool outputDevicesExpandable: canExpandDeviceList(displayAudioSinks, sink)
+  readonly property bool inputDevicesExpandable: canExpandDeviceList(displayAudioSources, source)
   readonly property bool outputDevicesCollapsed: compactDevices
-    && (!outputDevicesExpanded || displayAudioSinks.length <= 1)
+    && (!outputDevicesExpanded || !outputDevicesExpandable)
     && displayAudioSinks.length > 0
   readonly property bool inputDevicesCollapsed: compactDevices
-    && (!inputDevicesExpanded || displayAudioSources.length <= 1)
+    && (!inputDevicesExpanded || !inputDevicesExpandable)
     && displayAudioSources.length > 0
   readonly property var activeOutputRowNode: activeDisplayNode(displayAudioSinks, sink, preferredOutputName)
   readonly property var activeInputRowNode: activeDisplayNode(displayAudioSources, source, preferredInputName)
@@ -180,8 +203,14 @@ Panel {
     inputDevicesExpanded = false
     clampCursor()
   }
-  onDisplayAudioSinksChanged: if (outputDevicesExpanded && displayAudioSinks.length <= 1) outputDevicesExpanded = false
-  onDisplayAudioSourcesChanged: if (inputDevicesExpanded && displayAudioSources.length <= 1) inputDevicesExpanded = false
+  onOutputDevicesExpandableChanged: {
+    if (!outputDevicesExpandable) outputDevicesExpanded = false
+    clampCursor()
+  }
+  onInputDevicesExpandableChanged: {
+    if (!inputDevicesExpandable) inputDevicesExpanded = false
+    clampCursor()
+  }
   onOutputDevicesCollapsedChanged: clampCursor()
   onInputDevicesCollapsedChanged: clampCursor()
 
@@ -201,10 +230,16 @@ Panel {
     return null
   }
 
+  function canExpandDeviceList(list, liveDefault) {
+    return list.length > 1 || (list.length === 1 && list[0] !== liveDefault
+      && Model.nodeName(list[0]) !== Model.nodeName(liveDefault))
+  }
+
   function toggleDeviceList(section) {
     var expanding = section === "output" ? !outputDevicesExpanded : !inputDevicesExpanded
     var list = section === "output" ? displayAudioSinks : displayAudioSources
-    if (expanding && list.length <= 1) return false
+    var expandable = section === "output" ? outputDevicesExpandable : inputDevicesExpandable
+    if (expanding && !expandable) return false
     var active = section === "output" ? activeOutputRowNode : activeInputRowNode
     if (section === "output") outputDevicesExpanded = expanding
     else if (section === "input") inputDevicesExpanded = expanding
@@ -256,7 +291,8 @@ Panel {
       ? "Middle-click to " + (microphoneCurrentlyMuted ? "unmute" : "mute") + " microphone"
       : ""
     if (!activeRecording) {
-      var outputStatus = outputMuted ? "Output muted" : "Output " + Math.round(outputVolume * 100) + "%"
+      var outputStatus = !hasOutput ? "Output unavailable"
+        : outputMuted ? "Output muted" : "Output " + Math.round(outputVolume * 100) + "%"
       return microphoneAction === "" ? outputStatus : outputStatus + "\n" + microphoneAction
     }
 
@@ -295,7 +331,7 @@ Panel {
   property var displayAudioSources: []
   property var displayAudioStreams: []
   property var displayRecordingStreams: []
-  readonly property string nodeGeneration: audioService && audioService.state.generation || ""
+  readonly property string nodeGeneration: audioService && audioService.snapshot.generation || ""
   AudioNodeModel { id: sinkRows; nodes: root.displayAudioSinks; generation: root.nodeGeneration }
   AudioNodeModel { id: sourceRows; nodes: root.displayAudioSources; generation: root.nodeGeneration }
   AudioNodeModel { id: streamRows; nodes: root.displayAudioStreams; generation: root.nodeGeneration }
@@ -318,13 +354,12 @@ Panel {
   readonly property string panelError: !audioService || !audioService.ready
     ? "Audio service is unavailable" : audioService.error !== "" ? audioService.error
     : interactionError !== "" ? interactionError : defaultDeviceError !== ""
-    ? defaultDeviceError : (streamRouteError !== "" ? streamRouteError
-      : (outputGroups.error !== "" ? outputGroups.error : rulesStore.error))
+    ? defaultDeviceError : (streamRouteError !== "" ? streamRouteError : rulesStore.error)
   property var pendingStreamRoute: null
   property bool defaultSetPending: false
   property bool masterMutePending: false
   readonly property bool routeMutationBusy: !audioService || !audioService.ready || audioService.transactionBusy || defaultSetPending
-    || masterMutePending || pendingStreamRoute !== null || rulesStore.busy || outputGroups.busy
+    || masterMutePending || pendingStreamRoute !== null || rulesStore.busy
   readonly property bool directDeviceMutationBusy: !audioService || !audioService.ready || audioService.transactionBusy || sceneController.busy
     || defaultSetPending || masterMutePending
   onDirectDeviceMutationBusyChanged: if (!directDeviceMutationBusy)
@@ -356,9 +391,9 @@ Panel {
     return root.outputSinkRouteAvailable(node)
   })
   readonly property var streamOutputOptions: Model.streamOutputOptions(
-    streamRouteSinks, sink, routeNodeLabel)
+    streamRouteSinks, outputSinkRouteAvailable(sink) ? sink : null, routeNodeLabel)
   readonly property var recordingInputOptions: Model.recordingInputOptions(
-    displayAudioSources, source, nodeLabel)
+    routingSources, source, nodeLabel)
 
   // A DSP sink -- a speaker tuning, or EasyEffects -- can be the selected output
   // without being where loudness lives: changing its volume alters the level going
@@ -366,8 +401,7 @@ Panel {
   // and on a chain with a limiter it would change the tone as well.
   //
   // The shared native graph resolves the selected DSP output to its hardware.
-  readonly property var volumeSink: Model.outputVolumeNode(nodes, sink,
-    audioService && audioService.ready ? audioService.outputs : null)
+  readonly property var volumeSink: Model.outputVolumeNode(nodes, sink, outputState)
   onVolumeSinkChanged: enforceOutputVolumeLimit()
 
   // Carry sub-notch touchpad deltas between wheel events.
@@ -473,8 +507,8 @@ Panel {
   // confirmed PipeWire state across all active playback and recording targets.
   readonly property bool hasOutput: mutableAudioNode(volumeSink)
   readonly property bool hasInput: mutableAudioNode(source)
-  readonly property var masterState: audioService && audioService.ready && audioService.state && audioService.state.master
-    ? audioService.state.master : null
+  readonly property var masterState: audioService && audioService.ready && audioService.snapshot && audioService.snapshot.master
+    ? audioService.snapshot.master : null
   readonly property bool activeRecordingMuted: masterState
     ? masterState.recordingMuted === true
     : inputMuted
@@ -493,9 +527,9 @@ Panel {
   function sectionCount(section) {
     if (section === "scenes") return audioScenes.length
     if (section === "output") return outputDevicesCollapsed
-      ? (displayAudioSinks.length > 1 ? 1 : 0) : displayAudioSinks.length
+      ? (outputDevicesExpandable ? 1 : 0) : displayAudioSinks.length
     if (section === "input") return inputDevicesCollapsed
-      ? (displayAudioSources.length > 1 ? 1 : 0) : displayAudioSources.length
+      ? (inputDevicesExpandable ? 1 : 0) : displayAudioSources.length
     if (section === "streams") return displayAudioStreams.length
     if (section === "recording") return displayRecordingStreams.length
     return 0
@@ -911,7 +945,7 @@ Panel {
   // panel's brightnessName ladder; bands are wide enough that small
   // tweaks don't rename the room you're in.
   function outputVolumeName(volume, muted) {
-    return Model.outputVolumeName(volume, muted)
+    return hasOutput ? Model.outputVolumeName(volume, muted) : "Output unavailable"
   }
 
   function setOutputVolume(v) {
@@ -923,6 +957,8 @@ Panel {
   }
 
   function enforceOutputVolumeLimit() {
+    if (!audioControlSettingsLoaded || (audioService && audioService.storeErrors && audioService.storeErrors.settings))
+      return
     if (outputOverdrive || directDeviceMutationBusy) return
     if (outputVolume > 1) setOutputVolume(1)
     for (var i = 0; i < candidateStreams.length; i++) {
@@ -1159,10 +1195,12 @@ Panel {
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
 
+  readonly property bool inputPeakActive: (root.opened || root.recordingApplicationCount > 0)
+    && root.inputPeakSupported && !!root.source
   PwNodePeakMonitor {
     id: inputPeakMonitor
-    node: root.inputPeakSupported ? root.source : null
-    enabled: (root.opened || root.recordingApplicationCount > 0) && !!node
+    node: root.inputPeakActive ? root.source : null
+    enabled: root.inputPeakActive
   }
 
   AudioSceneController {
@@ -1284,8 +1322,8 @@ Panel {
       onActivateRequested: if (root.cursorActive) root.activateCursor()
       onCloseRequested: {
         // In the compact layout Escape first folds an open device list.
-        var outputOpen = root.outputDevicesExpanded && root.displayAudioSinks.length > 1
-        var inputOpen = root.inputDevicesExpanded && root.displayAudioSources.length > 1
+        var outputOpen = root.outputDevicesExpanded && root.outputDevicesExpandable
+        var inputOpen = root.inputDevicesExpanded && root.inputDevicesExpandable
         if (root.compactDevices && (outputOpen || inputOpen)) {
           var section = outputOpen && root.focusSection === "output" ? "output"
             : inputOpen && root.focusSection === "input" ? "input"
@@ -1547,7 +1585,9 @@ Panel {
               Text {
                 textFormat: Text.PlainText
                 id: outputPercent
-                text: Math.round((outputSlider.dragging ? outputSlider.liveValue : root.outputVolume) * 100) + "%"
+                text: root.hasOutput
+                  ? Math.round((outputSlider.dragging ? outputSlider.liveValue : root.outputVolume) * 100) + "%"
+                  : "—"
                 color: Qt.darker(root.bar.foreground, 1.4)
                 font.family: root.bar.fontFamily
                 font.pixelSize: Style.font.caption
@@ -1562,6 +1602,7 @@ Panel {
 
               AudioSlider {
                 id: outputSlider
+                wheelAdjustsSliders: root.wheelAdjustsSliders
                 bar: root.bar
                 anchors.top: parent.top
                 anchors.bottom: parent.bottom
@@ -1599,6 +1640,7 @@ Panel {
               glyph: Model.sinkGlyph(root.activeOutputRowNode)
               label: root.activeOutputRowNode ? root.nodeLabel(root.activeOutputRowNode) : "No output"
               deviceCount: root.displayAudioSinks.length
+              expandable: root.outputDevicesExpandable
               hasCursor: root.cursorActive && root.focusSection === "output"
                 && root.selectedIndex === 0 && outputPicker.expandable
               onHasCursorChanged: if (hasCursor) root.ensureCursorVisible(outputPicker)
@@ -1715,6 +1757,7 @@ Panel {
               // microphone level, the dimmed fill and knob are the gain.
               AudioSlider {
                 id: inputSlider
+                wheelAdjustsSliders: root.wheelAdjustsSliders
                 bar: root.bar
                 anchors.top: parent.top
                 anchors.bottom: parent.bottom
@@ -1757,6 +1800,7 @@ Panel {
               glyph: Model.sourceGlyph(root.activeInputRowNode)
               label: root.activeInputRowNode ? root.nodeLabel(root.activeInputRowNode) : "No input"
               deviceCount: root.displayAudioSources.length
+              expandable: root.inputDevicesExpandable
               hasCursor: root.cursorActive && root.focusSection === "input"
                 && root.selectedIndex === 0 && inputPicker.expandable
               onHasCursorChanged: if (hasCursor) root.ensureCursorVisible(inputPicker)
@@ -1826,6 +1870,7 @@ Panel {
 
               AudioStreamRow {
                 id: streamDelegate
+                wheelAdjustsSliders: root.wheelAdjustsSliders
                 required property int index
                 required property string nodeKey
                 width: panelColumn.width
@@ -1874,7 +1919,7 @@ Panel {
                 }
                 onPopupToggled: function(open) {
                   root.updateStreamOutputMenu(open)
-                  if (!open) Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+                  if (!open && root.opened) Qt.callLater(function() { if (root.opened) keyCatcher.forceActiveFocus() })
                 }
               }
             }
@@ -1902,6 +1947,7 @@ Panel {
 
               AudioStreamRow {
                 id: recordingStreamDelegate
+                wheelAdjustsSliders: root.wheelAdjustsSliders
                 required property int index
                 required property string nodeKey
                 width: panelColumn.width
@@ -1950,7 +1996,7 @@ Panel {
                 }
                 onPopupToggled: function(open) {
                   root.updateStreamOutputMenu(open)
-                  if (!open) Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+                  if (!open && root.opened) Qt.callLater(function() { if (root.opened) keyCatcher.forceActiveFocus() })
                 }
               }
             }

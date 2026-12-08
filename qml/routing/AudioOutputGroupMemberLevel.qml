@@ -11,6 +11,7 @@ Item {
   required property var node
   required property bool connected
   property real maximum: 1
+  property bool wheelAdjustsSliders: false
   property bool busy: false
   property bool hasKeyboardCursor: false
   property color foreground: Commons.Color.foreground
@@ -72,6 +73,7 @@ Item {
 
     AudioSlider {
       id: memberSlider
+      wheelAdjustsSliders: root.wheelAdjustsSliders
       width: parent.width
       minimum: 0
       maximum: root.maximum

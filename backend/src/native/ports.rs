@@ -27,7 +27,7 @@ impl From<&catalog::Port> for Port {
 #[derive(Clone)]
 pub(super) struct Change {
     identity: Identity,
-    device_id: u32,
+    pub(super) device_id: u32,
     device_serial: String,
     profile_device: i32,
     profile: Option<i32>,
@@ -244,7 +244,7 @@ impl Handle {
             .inner
             .sender
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .clone()
             .ok_or_else(|| Failure::new("disconnected", "PipeWire is unavailable"))?;
         let (reply, receive) = oneshot::channel();

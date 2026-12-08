@@ -3,6 +3,7 @@ import QtQuick.Controls
 import qs.Ui
 import qs.Commons
 import qs.Commons as Commons
+import "../components"
 
 CursorSurface {
   id: root
@@ -18,6 +19,7 @@ CursorSurface {
   signal createRequested()
   signal cursorRequested()
   signal menuToggled(bool open)
+  signal focusExited()
 
   property bool memberMenuReportedOpen: false
   readonly property bool nameFocused: groupNameField.activeFocus
@@ -47,9 +49,6 @@ CursorSurface {
     memberMenuReportedOpen = next
     menuToggled(next)
   }
-  function syncMemberValues() {
-    memberSelect.values = root.selectedMembers || []
-  }
   function syncNameText() {
     if (groupNameField.text !== root.groupName) groupNameField.text = root.groupName
   }
@@ -59,11 +58,7 @@ CursorSurface {
   }
 
   onGroupNameChanged: syncNameText()
-  onSelectedMembersChanged: syncMemberValues()
-  Component.onCompleted: {
-    syncNameText()
-    syncMemberValues()
-  }
+  Component.onCompleted: syncNameText()
   Component.onDestruction: reportMemberMenu(false)
 
   Row {
@@ -78,6 +73,7 @@ CursorSurface {
       id: groupNameField
       width: Math.max(Style.space(150), parent.width * 0.28)
       text: root.groupName
+      maximumLength: 48
       placeholderText: "Group name"
       color: root.foreground
       placeholderTextColor: Qt.darker(root.foreground, 1.8)
@@ -91,25 +87,28 @@ CursorSurface {
         border.width: 1
         border.color: groupNameField.activeFocus ? Commons.Color.accent
           : Qt.darker(root.foreground, 1.8)
-        radius: 0
+        radius: Style.cornerRadius
       }
       onTextEdited: root.nameEdited(text)
       onAccepted: {
         if (root.ready) root.createRequested()
         else if (memberSelect.enabled) memberSelect.toggle()
       }
-      Keys.onEscapePressed: groupNameField.focus = false
+      Keys.onEscapePressed: {
+        groupNameField.focus = false
+        root.focusExited()
+      }
       onActiveFocusChanged: if (activeFocus) root.cursorRequested()
     }
 
-    MultiSelect {
+    AudioDropdown {
       id: memberSelect
       width: parent.width - groupNameField.width - createButton.width - parent.spacing * 2
       showLabel: false
-      values: []
+      multiple: true
+      values: root.selectedMembers || []
       options: root.options
       triggerLabel: "Choose at least two outputs"
-      noSelectionText: "Choose at least two outputs"
       emptyText: "Connect two outputs to create a group"
       hasCursor: root.hasCursor
       enabled: !root.busy && root.options.length >= 2
@@ -118,7 +117,7 @@ CursorSurface {
       fontFamily: root.fontFamily
 
       onHovered: function(on) { if (on) root.cursorRequested() }
-      onChanged: function(values) { root.membersEdited(values) }
+      onSelectionChanged: function(values) { root.membersEdited(values) }
       onPopupOpenChanged: root.reportMemberMenu(popupOpen)
     }
 

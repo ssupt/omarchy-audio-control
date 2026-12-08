@@ -7,7 +7,7 @@ CursorSurface {
   id: root
 
   required property string deviceLabel
-  required property string state
+  required property string testState
   required property int secondsRemaining
   required property real level
   required property bool microphoneMuted
@@ -19,27 +19,27 @@ CursorSurface {
   signal discarded()
   signal hovered()
 
-  readonly property bool running: state === "starting" || state === "recording"
-    || state === "stopping" || state === "playing" || state === "cancelling"
-  readonly property bool ready: state === "ready"
-  readonly property bool primaryEnabled: state !== "stopping" && state !== "cancelling"
+  readonly property bool running: testState === "starting" || testState === "recording"
+    || testState === "stopping" || testState === "playing" || testState === "cancelling"
+  readonly property bool ready: testState === "ready"
+  readonly property bool primaryEnabled: testState !== "stopping" && testState !== "cancelling"
     && (running || ready || !microphoneMuted)
   readonly property string description: {
     if (error !== "") return error
-    if (state === "starting") return "Starting the microphone test…"
-    if (state === "recording")
+    if (testState === "starting") return "Starting the microphone test…"
+    if (testState === "recording")
       return "Recording… " + Math.max(0, secondsRemaining) + " seconds remaining."
-    if (state === "stopping") return "Finishing the partial recording…"
-    if (state === "cancelling") return "Cleaning up the microphone test…"
-    if (state === "ready") return "Private test clip ready. Play it back or discard it."
-    if (state === "playing") return "Playing the private test clip through the current output."
+    if (testState === "stopping") return "Finishing the partial recording…"
+    if (testState === "cancelling") return "Cleaning up the microphone test…"
+    if (testState === "ready") return "Private test clip ready. Play it back or discard it."
+    if (testState === "playing") return "Playing the private test clip through the current output."
     if (microphoneMuted) return "Unmute the microphone before recording a test."
     return "Record five seconds from the current input, then choose when to play it back."
   }
   readonly property string primaryIcon: running ? "󰓛" : (ready ? "󰐊" : "󰑊")
-  readonly property string primaryTooltip: state === "stopping" || state === "cancelling"
+  readonly property string primaryTooltip: testState === "stopping" || testState === "cancelling"
     ? "Finishing microphone test"
-    : (state === "starting" ? "Cancel microphone test"
+    : (testState === "starting" ? "Cancel microphone test"
     : (running ? "Stop and keep microphone test"
     : (ready ? "Play microphone test" : "Record five-second microphone test")
     ))
@@ -123,10 +123,11 @@ CursorSurface {
       opacity: root.microphoneMuted ? 0.35 : 1
 
       Rectangle {
+        anchors.left: parent.left
         height: parent.height
         width: parent.width * Math.max(0, Math.min(1, root.level))
         color: root.level >= 0.98 ? root.urgent : root.foreground
-        Behavior on width { NumberAnimation { duration: 70 } }
+        Behavior on width { NumberAnimation { duration: Style.duration(70) } }
       }
     }
   }

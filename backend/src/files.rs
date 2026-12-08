@@ -20,9 +20,6 @@ pub struct MutationLocks {
     _current: FileLock,
 }
 impl FileLock {
-    pub fn descriptor(&self) -> std::os::fd::RawFd {
-        self._file.as_raw_fd()
-    }
     pub async fn mutation() -> Result<MutationLocks> {
         // Always acquire in this order. The companion takes the legacy lock
         // first and then the current lock during the paired release.
@@ -40,20 +37,8 @@ impl FileLock {
         Self::runtime("omarchy-audio-settings.lock".to_owned()).await
     }
     async fn runtime(name: String) -> Result<Self> {
-        let runtime = std::env::var_os("AUDIO_CONTROL_PRIVATE_RUNTIME_DIR")
-            .or_else(|| std::env::var_os("XDG_RUNTIME_DIR"))
-            .ok_or_else(|| Failure::new("unsafe_path", "Private audio runtime is unavailable"))?;
-        let runtime = PathBuf::from(runtime);
-        let metadata = fs::symlink_metadata(&runtime)?;
-        // SAFETY: geteuid has no preconditions.
-        if !runtime.is_absolute()
-            || !metadata.is_dir()
-            || metadata.mode() & 0o022 != 0
-            || metadata.uid() != unsafe { libc::geteuid() }
-        {
-            return Err(Failure::new("unsafe_path", "Audio runtime is not private"));
-        }
-        tokio::task::spawn_blocking(move || Self::acquire(&runtime.join(name)))
+        let path = runtime_directory()?.join(name);
+        tokio::task::spawn_blocking(move || Self::acquire(&path))
             .await
             .map_err(|_| Failure::new("internal_error", "Could not acquire audio lock"))?
     }
@@ -62,55 +47,90 @@ impl FileLock {
         let parent = path
             .parent()
             .ok_or_else(|| Failure::new("unsafe_path", "Lock needs a parent directory"))?;
+        // SAFETY: geteuid has no memory/ownership preconditions.
+        let uid = unsafe { libc::geteuid() };
         let directory = fs::symlink_metadata(parent)?;
-        if !directory.is_dir() || (directory.mode() & 0o022 != 0 && directory.mode() & 0o1000 == 0)
-        {
+        let writable_by_others = directory.mode() & 0o022 != 0;
+        let root_sticky = directory.uid() == 0 && directory.mode() & 0o1000 != 0;
+        if !directory.is_dir() || (writable_by_others && !root_sticky) {
             return Err(Failure::new(
                 "unsafe_path",
                 "Lock directory is writable by other users",
             ));
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open(&path)?;
-        let metadata = file.metadata()?;
-        // SAFETY: geteuid has no memory/ownership preconditions.
-        let uid = unsafe { libc::geteuid() };
-        let linked = fs::symlink_metadata(&path)?;
-        if !metadata.is_file()
-            || metadata.uid() != uid
-            || metadata.nlink() != 1
-            || linked.file_type().is_symlink()
-            || linked.ino() != metadata.ino()
-            || linked.dev() != metadata.dev()
-        {
-            return Err(Failure::new(
-                "unsafe_path",
-                "Lock is not a private regular file",
-            ));
-        }
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            // SAFETY: file owns this valid descriptor throughout the call.
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-                break;
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+                .open(&path)?;
+            let metadata = file.metadata()?;
+            let linked = fs::symlink_metadata(&path)?;
+            if !metadata.is_file()
+                || metadata.uid() != uid
+                || metadata.nlink() != 1
+                || linked.file_type().is_symlink()
+                || linked.ino() != metadata.ino()
+                || linked.dev() != metadata.dev()
+            {
+                return Err(Failure::new(
+                    "unsafe_path",
+                    "Lock is not a private regular file",
+                ));
             }
-            let error = std::io::Error::last_os_error();
-            if error.kind() != std::io::ErrorKind::WouldBlock {
-                return Err(error.into());
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            loop {
+                // SAFETY: file owns this valid descriptor throughout the call.
+                if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                    break;
+                }
+                let error = std::io::Error::last_os_error();
+                if error.kind() != std::io::ErrorKind::WouldBlock {
+                    return Err(error.into());
+                }
+                if Instant::now() >= deadline {
+                    return Err(Failure::new("busy", "Audio configuration is busy"));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // Re-verify after acquiring flock so we never hold a lock on an
+            // unlinked inode while another writer locks a newly created path.
+            let post_meta = file.metadata()?;
+            let post_linked = fs::symlink_metadata(&path).ok();
+            if post_linked.is_some_and(|l| {
+                !l.file_type().is_symlink()
+                    && l.ino() == post_meta.ino()
+                    && l.dev() == post_meta.dev()
+            }) && post_meta.nlink() == 1
+            {
+                return Ok(Self { _file: file });
             }
             if Instant::now() >= deadline {
                 return Err(Failure::new("busy", "Audio configuration is busy"));
             }
-            std::thread::sleep(Duration::from_millis(20));
         }
-        Ok(Self { _file: file })
     }
+}
+
+pub fn runtime_directory() -> Result<PathBuf> {
+    let runtime = std::env::var_os("AUDIO_CONTROL_PRIVATE_RUNTIME_DIR")
+        .filter(|value| !value.is_empty())
+        .or_else(|| std::env::var_os("XDG_RUNTIME_DIR").filter(|value| !value.is_empty()))
+        .map(PathBuf::from)
+        .ok_or_else(|| Failure::new("unsafe_path", "Private audio runtime is unavailable"))?;
+    let metadata = fs::symlink_metadata(&runtime)?;
+    // SAFETY: geteuid has no preconditions.
+    if !runtime.is_absolute()
+        || !metadata.is_dir()
+        || metadata.mode() & 0o022 != 0
+        || metadata.uid() != unsafe { libc::geteuid() }
+    {
+        return Err(Failure::new("unsafe_path", "Audio runtime is not private"));
+    }
+    Ok(runtime)
 }
 
 // Dotfiles managers commonly symlink the configuration directory. Resolve that
@@ -126,21 +146,29 @@ pub fn resolve_parent(path: &Path) -> Result<PathBuf> {
     Ok(fs::canonicalize(parent)?.join(name))
 }
 
-pub fn read_json(path: &Path, limit: usize) -> Result<Option<Value>> {
+pub enum JsonFile {
+    Missing,
+    Empty,
+    Value(Value),
+}
+
+pub fn read_json_file(path: &Path, limit: usize) -> Result<JsonFile> {
     let file = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(path)
     {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(JsonFile::Missing),
         Err(error) => return Err(error.into()),
     };
     let metadata = file.metadata()?;
-    if !metadata.is_file() {
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    if !metadata.is_file() || metadata.uid() != uid {
         return Err(Failure::new(
             "invalid_store",
-            "Audio configuration is not a regular file",
+            "Audio configuration is not a private regular file",
         ));
     }
     if metadata.len() > limit as u64 {
@@ -158,7 +186,7 @@ pub fn read_json(path: &Path, limit: usize) -> Result<Option<Value>> {
         ));
     }
     if bytes.is_empty() {
-        return Ok(None);
+        return Ok(JsonFile::Empty);
     }
     let value: Value = serde_json::from_slice(&bytes).map_err(|_| {
         Failure::new(
@@ -178,7 +206,14 @@ pub fn read_json(path: &Path, limit: usize) -> Result<Option<Value>> {
             "Audio configuration uses an unsupported version; refusing to overwrite it",
         ));
     }
-    Ok(Some(value))
+    Ok(JsonFile::Value(value))
+}
+
+pub fn read_json(path: &Path, limit: usize) -> Result<Option<Value>> {
+    match read_json_file(path, limit)? {
+        JsonFile::Missing | JsonFile::Empty => Ok(None),
+        JsonFile::Value(value) => Ok(Some(value)),
+    }
 }
 
 pub fn write_json(path: &Path, value: &Value, limit: usize) -> Result<()> {
@@ -212,7 +247,10 @@ pub fn write_json(path: &Path, value: &Value, limit: usize) -> Result<()> {
     temporary
         .persist(path)
         .map_err(|error| Failure::from(error.error))?;
-    File::open(parent)
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(parent)
         .and_then(|directory| directory.sync_all())
         .map_err(|_| {
             Failure::unknown(

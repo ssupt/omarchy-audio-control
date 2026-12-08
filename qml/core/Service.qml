@@ -22,30 +22,70 @@ Item {
   property string backendVersion: ""
   property var capabilities: []
   property string error: ""
-  property var state: ({})
+  property var snapshot: ({})
   property var stores: ({})
   property var storeErrors: ({})
   property var policies: ({})
   property var profiles: []
   property var ports: []
   property var outputs: ({})
+  property var inputLoopbacks: ({})
+  property var recordingRouteLoopbacks: ({})
+  property var pcmDevices: []
   property var routes: ({ playback: {}, recording: {}, error: "" })
-  readonly property bool busy: state.busy === true
+  readonly property bool busy: snapshot.busy === true
   readonly property bool transactionBusy: busy
-    && state.operation !== "node.audio" && state.operation !== "node.level"
+    && snapshot.operation !== "node.audio" && snapshot.operation !== "node.level"
   onTransactionBusyChanged: if (!transactionBusy) flushNodeChanges()
   property var client: null
   property bool destroying: false
   property bool faulted: false
+  property bool customBackendCommand: false
+  property int consecutiveFailures: 0
   property string lastLevelError: ""
   property string preparedPathOutput: ""
   property var inFlightNodeChanges: ({})
   property var pendingNodeChanges: ({})
   property int activeTransactions: 0
   property int nodeChangeEpoch: 0
+  property int resetEpoch: 0
+  property var quickPanels: []
+  property string lastCatalogRevision: ""
+  property string lastStoresJson: ""
+  property string lastStoreErrorsJson: ""
+  property string lastPoliciesJson: ""
+  property string lastRoutesJson: ""
+  property string lastOutputsJson: ""
 
   // The quick mixer and advanced window share one audio control session.
   signal quickPanelOpened()
+
+  function registerQuickPanel(panel) {
+    if (!panel) return
+    if (quickPanels.indexOf(panel) === -1) quickPanels.push(panel)
+  }
+  function unregisterQuickPanel(panel) {
+    var index = quickPanels.indexOf(panel)
+    if (index >= 0) quickPanels.splice(index, 1)
+  }
+  function toggleQuickPanel() {
+    var target = null
+    for (var i = 0; i < quickPanels.length; i++) {
+      var panel = quickPanels[i]
+      if (!panel) continue
+      if (panel.opened) { target = panel; break }
+    }
+    if (!target) {
+      for (var j = 0; j < quickPanels.length; j++) {
+        var candidate = quickPanels[j]
+        if (!candidate) continue
+        if (candidate.activeMonitor) { target = candidate; break }
+        if (!target) target = candidate
+      }
+    }
+    if (!target || typeof target.toggleQuickMixer !== "function") return false
+    return target.toggleQuickMixer()
+  }
 
   // Capture events belong to the shared service, not each monitor's panel.
   readonly property bool captureNotifications: !stores.settings || stores.settings.captureNotifications !== false
@@ -78,17 +118,26 @@ Item {
     if (!captureNotifications || additions.length === 0 || !notificationsAvailable) return
 
     function escapeMarkup(text) {
-      return String(text || "")
+      var trimmed = Array.from(String(text || "")).slice(0, 120).join("")
+      return trimmed
         .replace(/&/g, "&amp;")
         .replace(/</g, "&lt;")
         .replace(/>/g, "&gt;")
     }
+    var maxShown = 5
     var safe = []
-    for (var i = 0; i < additions.length; i++) safe.push(escapeMarkup(additions[i]))
+    for (var i = 0; i < additions.length && i < maxShown; i++) safe.push(escapeMarkup(additions[i]))
     var summary = "Microphone access started"
-    var body = safe.length === 1
+    var body = additions.length === 1
       ? safe[0] + " is now using the microphone."
-      : safe.length + " applications started using the microphone: " + safe.join(", ")
+      : additions.length + " applications started using the microphone: " + safe.join(", ")
+        + (additions.length > maxShown ? " and " + (additions.length - maxShown) + " more" : "")
+    if (body.length > 1024) {
+      var cut = body.slice(0, 1021)
+      var amp = cut.lastIndexOf("&")
+      if (amp >= 0 && cut.indexOf(";", amp) === -1) cut = cut.slice(0, amp)
+      body = cut + "…"
+    }
     Quickshell.execDetached([
       "notify-send",
       "--app-name", "Advanced Audio Control",
@@ -115,6 +164,9 @@ Item {
     var wrapped = callback
     var savedPending = null
     var savedEpoch = nodeChangeEpoch || 0
+    var savedResetEpoch = resetEpoch || 0
+    var completedSynchronously = false
+    var idAssigned = false
     if (transactional) {
       // Save queued tails and epoch until client.request confirms dispatch;
       // if rejected synchronously (not ready / queue full / invalid), restore them intact.
@@ -125,34 +177,40 @@ Item {
       }
       activeTransactions = (activeTransactions || 0) + 1
       wrapped = function(result, failure) {
+        completedSynchronously = true
         root.activeTransactions = Math.max(0, (root.activeTransactions || 0) - 1)
         try { if (callback) callback(result, failure) }
-        finally { root.flushNodeChanges() }
+        finally { if (idAssigned) root.flushNodeChanges() }
       }
     }
     var id = client.request(method, params || {}, wrapped, settings)
-    if (transactional && id === "" && savedPending !== null) {
+    idAssigned = true
+    if (transactional && id === "" && savedPending !== null && (resetEpoch || 0) === savedResetEpoch) {
       pendingNodeChanges = savedPending
       nodeChangeEpoch = savedEpoch
+      if (completedSynchronously) flushNodeChanges()
+    } else if (transactional && completedSynchronously) {
+      flushNodeChanges()
     }
     return id
   }
   function identityForNode(node) {
-    if (!ready || !state.graphReady || !node) return null
+    if (!ready || !snapshot.graphReady || !node) return null
     var id = Model.nodeObjectId(node)
     var serial = Model.nodeSerial(node)
-    var nodes = state.nodes || []
+    var nodes = snapshot.nodes || []
     var found = false
     for (var i = 0; i < nodes.length; i++) {
       if (String(nodes[i].id) === id && nodes[i].serial === serial) { found = true; break }
     }
-    return found ? { generation: state.generation, id: Number(id), serial: serial } : null
+    return found ? { generation: snapshot.generation, id: Number(id), serial: serial } : null
   }
   function clearNodeChanges() {
     inFlightNodeChanges = ({})
     pendingNodeChanges = ({})
     activeTransactions = 0
     nodeChangeEpoch = (nodeChangeEpoch || 0) + 1
+    resetEpoch = (resetEpoch || 0) + 1
   }
   function patchesEqual(a, b) {
     if (!a || !b) return false
@@ -167,7 +225,7 @@ Item {
   }
   function flushNodeChanges() {
     if (!client || !client.hasCapacity() || transactionBusy || (activeTransactions || 0) > 0) return
-    var generation = String(state && state.generation || "")
+    var generation = String(snapshot && snapshot.generation || "")
     var keys = Object.keys(pendingNodeChanges)
     for (var i = 0; i < keys.length; i++) {
       var key = keys[i]
@@ -243,10 +301,18 @@ Item {
   }
   function scheduleReconnect() {
     if (destroying) return
+    consecutiveFailures = Math.min(20, consecutiveFailures + 1)
+    if (!customBackendCommand && backendCommand.length > 0 && consecutiveFailures >= 2) {
+      backendCommand = []
+    }
+    reconnectTimer.interval = consecutiveFailures <= 2 ? 3000
+      : (consecutiveFailures <= 4 ? 5000
+        : Math.min(30000, 5000 * Math.pow(2, consecutiveFailures - 4)))
     // Defer process changes out of its signal handler to avoid binding loops.
     reconnectTimer.restart()
   }
   Component.onCompleted: {
+    customBackendCommand = backendCommand.length > 0
     client = new Protocol.Client({
       expectedBuildId: ReleasePaths.buildId,
       deadline: function(value) {
@@ -263,6 +329,7 @@ Item {
         root.capabilities = info ? info.capabilities : []
         if (value) {
           root.faulted = false
+          root.consecutiveFailures = 0
           root.lastLevelError = ""
           root.error = ""
         } else {
@@ -271,19 +338,42 @@ Item {
       },
       capacity: function() { root.flushNodeChanges() },
       state: function(value) {
-        if (JSON.stringify(root.stores) !== JSON.stringify(value.stores || {})) root.stores = value.stores || {}
-        if (JSON.stringify(root.storeErrors) !== JSON.stringify(value.storeErrors || {})) root.storeErrors = value.storeErrors || {}
-        if (JSON.stringify(root.policies) !== JSON.stringify(value.policies || {})) root.policies = value.policies || {}
-        if (JSON.stringify(root.profiles) !== JSON.stringify(value.profiles || [])) root.profiles = value.profiles || []
-        if (JSON.stringify(root.ports) !== JSON.stringify(value.ports || [])) root.ports = value.ports || []
-        if (JSON.stringify(root.routes) !== JSON.stringify(value.routes || {})) root.routes = value.routes || {}
-        if (JSON.stringify(root.outputs) !== JSON.stringify(value.outputs || {})) root.outputs = value.outputs || {}
-        root.state = value
+        var nextStores = value.stores || {}
+        var storesJson = JSON.stringify(nextStores)
+        if (storesJson !== root.lastStoresJson) { root.lastStoresJson = storesJson; root.stores = nextStores }
+        var nextStoreErrors = value.storeErrors || {}
+        var storeErrorsJson = JSON.stringify(nextStoreErrors)
+        if (storeErrorsJson !== root.lastStoreErrorsJson) { root.lastStoreErrorsJson = storeErrorsJson; root.storeErrors = nextStoreErrors }
+        var nextPolicies = value.policies || {}
+        var policiesJson = JSON.stringify(nextPolicies)
+        if (policiesJson !== root.lastPoliciesJson) { root.lastPoliciesJson = policiesJson; root.policies = nextPolicies }
+        var nextRoutes = value.routes || {}
+        var routesJson = JSON.stringify(nextRoutes)
+        if (routesJson !== root.lastRoutesJson) { root.lastRoutesJson = routesJson; root.routes = nextRoutes }
+        var nextOutputs = value.outputs || {}
+        var outputsJson = JSON.stringify(nextOutputs)
+        if (outputsJson !== root.lastOutputsJson) { root.lastOutputsJson = outputsJson; root.outputs = nextOutputs }
+        var catalogRev = String(value.catalogRevision || "")
+        if (catalogRev === "" || catalogRev !== root.lastCatalogRevision) {
+          root.lastCatalogRevision = catalogRev
+          if (JSON.stringify(root.profiles) !== JSON.stringify(value.profiles || [])) root.profiles = value.profiles || []
+          if (JSON.stringify(root.ports) !== JSON.stringify(value.ports || [])) root.ports = value.ports || []
+          if (JSON.stringify(root.inputLoopbacks) !== JSON.stringify(value.inputLoopbacks || {}))
+            root.inputLoopbacks = value.inputLoopbacks || {}
+          if (JSON.stringify(root.recordingRouteLoopbacks) !== JSON.stringify(value.recordingRouteLoopbacks || {}))
+            root.recordingRouteLoopbacks = value.recordingRouteLoopbacks || {}
+          if (JSON.stringify(root.pcmDevices) !== JSON.stringify(value.pcmDevices || []))
+            root.pcmDevices = value.pcmDevices || []
+        }
+        root.snapshot = value
       },
       fault: function(message) {
         root.faulted = true
         root.lastLevelError = ""
         root.error = message
+        if (!root.customBackendCommand && String(message || "").indexOf("do not match") !== -1) {
+          root.backendCommand = []
+        }
         if (!root.destroying) restartProcessTimer.restart()
       },
       callbackError: function() { console.warn("Audio command callback failed") }
@@ -420,7 +510,7 @@ Item {
   }
   Timer {
     id: reconnectTimer
-    interval: 5000
+    interval: 3000
     onTriggered: {
       if (root.destroying) return
       if (root.backendCommand.length) {

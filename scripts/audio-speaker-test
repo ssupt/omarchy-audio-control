@@ -16,10 +16,9 @@ source "$script_dir/.audio-common"
 audio_acquire_mutation_lock || exit 1
 
 sink_name=$1
-speaker_command=${AUDIO_CONTROL_SPEAKER_TEST_COMMAND:-speaker-test}
-command -v jq >/dev/null
-speaker_path=$(command -v "$speaker_command")
-LC_ALL=C
+command -v -- jq >/dev/null
+speaker_path=$(command -v -- speaker-test)
+export LC_ALL=C
 
 jq -ne --arg sink "$sink_name" '
   ($sink | length) > 0 and ($sink | length) <= 160
@@ -31,10 +30,10 @@ jq -ne --arg sink "$sink_name" '
 }
 
 maximum_pactl_bytes=16777216
-sinks_json=$(timeout 4s pactl -f json list sinks |
-  head -c "$((maximum_pactl_bytes + 1))") || exit 1
-(( ${#sinks_json} <= maximum_pactl_bytes )) || {
-  echo "Audio output information is too large" >&2
+sinks_json=""
+audio_capture_bounded sinks_json "$maximum_pactl_bytes" \
+  timeout -- 4s pactl -f json list sinks || {
+  echo "Could not inspect audio outputs" >&2
   exit 1
 }
 
@@ -50,20 +49,23 @@ sink=$(jq -cer --arg sink "$sink_name" '
   exit 2
 }
 
+# This core diagnostic deliberately caps the test at 7.1. Larger mappings
+# belong to the optional studio plugin, where remapping is explicit.
 channels=$(jq -er '
-  try ((.sample_specification // "")
-    | capture("(?<count>[0-9]+)ch").count | tonumber) catch 0
+  try (
+    ((.sample_specification // "") | capture("(?<count>[0-9]+)ch").count) as $raw
+    | if ($raw | test("^0+$")) then 0
+      elif ($raw | length) > 9 then 8
+      else ($raw | tonumber | if . > 8 then 8 else . end)
+      end
+  ) catch 0
 ' <<<"$sink")
-[[ $channels =~ ^[1-9][0-9]*$ ]] || {
+[[ $channels =~ ^[1-8]$ ]] || {
   echo "The selected output does not report a testable channel layout" >&2
   exit 2
 }
 
-# This core diagnostic deliberately caps the test at 7.1. Larger mappings
-# belong to the optional studio plugin, where remapping is explicit.
-(( channels > 8 )) && channels=8
-
 export PULSE_SINK=$sink_name
 export PULSE_PROP="application.id=ssupt.audio-control application.name='Advanced Audio Control' media.name='Speaker channel test'"
-exec timeout --foreground --kill-after=2 30 \
+exec timeout --foreground --kill-after=2 -- 30 \
   "$speaker_path" -D pulse -c "$channels" -t wav -l 1 -S 35

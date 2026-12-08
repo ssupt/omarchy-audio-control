@@ -88,10 +88,10 @@ with tempfile.TemporaryDirectory(prefix='audio-microphone-') as temporary:
                      and item['info']['props'].get('media.class') == 'Stream/'+direction+'/Audio'
                      and item['info']['state'] == 'running'), None)
 
-    def recreate_source():
+    def create_virtual_source(name, policy=''):
         run('pw-cli', 'create-node', 'adapter',
-            '{ factory.name = audiotestsrc node.name = audio_test_input '
-            'node.description = "Audio Test Input" media.class = Audio/Source '
+            f'{{ factory.name = audiotestsrc node.name = {name} {policy} '
+            'node.description = "Audio Test Input" media.class = Audio/Source/Virtual '
             'audio.position = [ MONO ] object.linger = true '
             'adapter.auto-port-config = { mode = dsp monitor = true position = preserve } }')
 
@@ -174,6 +174,18 @@ with tempfile.TemporaryDirectory(prefix='audio-microphone-') as temporary:
         discarded()
         print('PASS: real pw-record samples and explicit pw-play on dummy audio', flush=True)
 
+        # WirePlumber leaves this source out of its linkable nodes. The test
+        # recorder must fail while the default microphone remains available.
+        create_virtual_source('audio_test_unavailable', 'wireplumber.is-virtual = true')
+        unavailable = identity('audio_test_unavailable')
+        revision = int(observer.state['revision'])
+        control.request('microphone.start', dict(owner='private-test', record=True, identity=unavailable))
+        observer.wait_state(lambda s: int(s['revision']) > revision and
+                            s['microphone']['state'] == 'idle' and s['microphone']['error'])
+        discarded()
+        run('pw-cli', 'destroy', str(unavailable['id']))
+        print('PASS: an unrouteable test microphone cannot fall back to the default source', flush=True)
+
         started_at = time.monotonic()
         recorder = start_recording(source)
         state = observer.wait_state(lambda s: s.get('microphone', {}).get('state') != 'recording')
@@ -203,7 +215,7 @@ with tempfile.TemporaryDirectory(prefix='audio-microphone-') as temporary:
         state = discarded()
         assert state['microphone']['error'], state['microphone']
         stopped(recorder, changed_at)
-        recreate_source()
+        create_virtual_source('audio_test_input')
         replacement = identity(previous=source['serial'])
         assert replacement['generation'] == source['generation']
         # Reconnecting an identically named source cannot authorize a new capture.
@@ -216,6 +228,9 @@ with tempfile.TemporaryDirectory(prefix='audio-microphone-') as temporary:
         assert discarded()['microphone']['error']
         print('PASS: source removal discards capture; replacement rejects the old identity', flush=True)
 
+        captured = control.request('scene.capture', dict(name='Virtual microphone'))
+        virtual = next(d for d in captured['devices'] if d['name'] == 'audio_test_input')
+        assert virtual['direction'] == 'input' and virtual['muted'] is False, virtual
         recorder = start_recording(replacement)
         # Change the source outside the service's mutation queue while recording.
         changed_at = time.monotonic()
@@ -226,7 +241,7 @@ with tempfile.TemporaryDirectory(prefix='audio-microphone-') as temporary:
         replacement = identity()
         time.sleep(.5)
         discarded()
-        print('PASS: external source mute cancels capture; unmute does not restart it', flush=True)
+        print('PASS: scenes and recording support virtual sources, and mute cancels capture', flush=True)
 
         recorder = start_recording(replacement)
         changed_at = time.monotonic()

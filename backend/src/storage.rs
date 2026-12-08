@@ -76,12 +76,13 @@ impl Storage {
     }
     pub fn path(&self, kind: Kind) -> Result<PathBuf> {
         let path = std::env::var_os(kind.override_variable())
+            .filter(|value| !value.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| self.directory.join(kind.filename()));
-        if !path.is_absolute() {
+        if !path.is_absolute() || path.parent().is_none() || path.file_name().is_none() {
             return Err(Failure::new(
                 "unsafe_path",
-                "Audio store path must be absolute",
+                "Audio store path must be an absolute file path",
             ));
         }
         Ok(path)
@@ -180,8 +181,13 @@ impl Storage {
             "store.read" => self.read(request.params::<Read>()?.store)?,
             "settings.set" => {
                 let params = request.params::<Setting>()?;
-                if !["outputOverdrive", "captureNotifications", "compactDevices"]
-                    .contains(&params.key.as_str())
+                if ![
+                    "outputOverdrive",
+                    "captureNotifications",
+                    "compactDevices",
+                    "wheelAdjustsSliders",
+                ]
+                .contains(&params.key.as_str())
                 {
                     return Err(invalid());
                 }
@@ -201,23 +207,10 @@ impl Storage {
             }
             "preferences.profile" => {
                 let params = request.params::<Profile>()?;
-                let address = bluetooth_address(&params.address);
+                let address = strict_bluetooth_address(&params.address).ok_or_else(invalid)?;
                 require_identifier(&params.profile, 160)?;
-                if address.len() != 12 {
-                    return Err(invalid());
-                }
                 self.update(Kind::Preferences, |store| {
-                    let profiles = store["bluetoothProfiles"].as_object_mut().unwrap();
-                    profiles.shift_remove(&address);
-                    while profiles.len() >= 128 {
-                        if let Some(oldest) = profiles.keys().next().cloned() {
-                            profiles.shift_remove(&oldest);
-                        } else {
-                            break;
-                        }
-                    }
-                    profiles.insert(address, json!(params.profile));
-                    Ok(())
+                    upsert_bluetooth_profile(store, &address, &params.profile)
                 })?
             }
             "rules.set_app" => {
@@ -241,20 +234,8 @@ impl Storage {
             }
             "rules.delete_app" => {
                 let params = request.params::<DeleteRule>()?;
-                let app = label(&json!(params.app), 120).to_ascii_lowercase();
-                if app.is_empty() {
-                    return Err(invalid());
-                }
-                require_direction(&params.direction, true)?;
-                self.update(Kind::Rules, |store| {
-                    let rules = store["appRules"].as_array_mut().unwrap();
-                    let before = rules.len();
-                    rules.retain(|r| r["app"] != app || r["direction"] != params.direction);
-                    if rules.len() != before {
-                        set_pending_default(store, &app, &params.direction, true);
-                    }
-                    Ok(())
-                })?
+                let (value, _) = self.delete_app_rule(&params.app, &params.direction)?;
+                value
             }
             "devices.forget" => {
                 let params = request.params::<ForgottenDevice>()?;
@@ -337,6 +318,44 @@ impl Storage {
         };
         Ok(Some(value))
     }
+
+    pub fn delete_app_rule(&self, raw_app: &str, direction: &str) -> Result<(Value, bool)> {
+        let app = label(&json!(raw_app), 120).to_ascii_lowercase();
+        if app.is_empty() {
+            return Err(invalid());
+        }
+        require_direction(direction, true)?;
+        let mut existed = false;
+        let value = self.update(Kind::Rules, |store| {
+            let rules = store["appRules"].as_array_mut().unwrap();
+            let before = rules.len();
+            rules.retain(|r| r["app"] != app || r["direction"] != direction);
+            existed = rules.len() != before;
+            if existed {
+                set_pending_default(store, &app, direction, true);
+            }
+            Ok(())
+        })?;
+        Ok((value, existed))
+    }
+}
+
+pub fn upsert_bluetooth_profile(store: &mut Value, address: &str, profile: &str) -> Result<()> {
+    let address = strict_bluetooth_address(address).ok_or_else(invalid)?;
+    require_identifier(profile, 160)?;
+    let profiles = store["bluetoothProfiles"]
+        .as_object_mut()
+        .ok_or_else(invalid)?;
+    profiles.shift_remove(&address);
+    while profiles.len() >= 128 {
+        if let Some(oldest) = profiles.keys().next().cloned() {
+            profiles.shift_remove(&oldest);
+        } else {
+            break;
+        }
+    }
+    profiles.insert(address, json!(profile));
+    Ok(())
 }
 
 fn invalid() -> Failure {
@@ -367,7 +386,16 @@ pub fn label(value: &Value, maximum: usize) -> String {
     };
     let text: String = text
         .chars()
-        .map(|c| if forbidden(c) { ' ' } else { c })
+        .map(|c| {
+            if forbidden(c)
+                || c.is_whitespace()
+                || matches!(c, '\u{200b}'..='\u{200d}' | '\u{feff}')
+            {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect();
     text.split(' ')
         .filter(|s| !s.is_empty())
@@ -383,6 +411,24 @@ pub fn bluetooth_address(value: &str) -> String {
         .filter(char::is_ascii_hexdigit)
         .collect::<String>()
         .to_ascii_lowercase()
+}
+pub fn strict_bluetooth_address(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    if bytes.len() == 12 && bytes.iter().all(u8::is_ascii_hexdigit) {
+        return Some(value.to_ascii_lowercase());
+    }
+    if bytes.len() == 17
+        && bytes.iter().enumerate().all(|(index, byte)| {
+            if (index + 1) % 3 == 0 {
+                b":_-".contains(byte)
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        })
+    {
+        return Some(bluetooth_address(value));
+    }
+    None
 }
 fn canonical_bluetooth_address(value: &str) -> Option<String> {
     let bytes = value.as_bytes();
@@ -497,15 +543,16 @@ fn keep_last(values: &mut Vec<Value>, maximum: usize) {
         values.drain(..values.len() - maximum);
     }
 }
-fn unique(values: impl Iterator<Item = (String, Value)>, max: usize) -> Vec<Value> {
+fn unique_last(values: impl Iterator<Item = (String, Value)>, max: usize) -> Vec<Value> {
     let mut seen = BTreeSet::new();
-    values
+    let mut result: Vec<Value> = values
         .filter_map(|(key, value)| if seen.insert(key) { Some(value) } else { None })
-        .take(max)
-        .collect()
+        .collect();
+    keep_last(&mut result, max);
+    result
 }
 fn strings(value: &Value, max: usize) -> Value {
-    json!(unique(
+    json!(unique_last(
         array(value, 256).filter_map(|value| {
             let name = identifier(value, 160);
             if name.is_empty() {
@@ -540,33 +587,51 @@ pub fn set_pending_default(store: &mut Value, app: &str, direction: &str, pendin
 }
 
 pub fn normalize(kind: Kind, raw: &Value) -> Value {
+    let mut value = if raw.is_object() {
+        raw.clone()
+    } else {
+        json!({})
+    };
+    value["version"] = json!(1);
     match kind {
         Kind::Settings => {
-            let mut value = raw.clone();
-            value["version"] = json!(1);
             value["outputOverdrive"] = json!(raw["outputOverdrive"] == true);
             value["captureNotifications"] = json!(raw["captureNotifications"] != false);
             value["compactDevices"] = json!(raw["compactDevices"] == true);
+            value["wheelAdjustsSliders"] = json!(raw["wheelAdjustsSliders"] == true);
             value
         }
         Kind::Preferences => {
+            // Preserve unknown top-level keys (such as companion plugin fields like
+            // bluetoothAudioPolicies) while normalizing our owned keys.
             let mut profiles = Map::new();
-            for (key, value) in raw["bluetoothProfiles"]
+            for (key, entry) in raw["bluetoothProfiles"]
                 .as_object()
                 .into_iter()
                 .flatten()
                 .take(512)
             {
-                let address = bluetooth_address(key);
-                let profile = identifier(value, 160);
-                if address.len() == 12 && !profile.is_empty() && profiles.len() < 128 {
-                    profiles.entry(address).or_insert(json!(profile));
+                let Some(address) = strict_bluetooth_address(key) else {
+                    continue;
+                };
+                let profile = identifier(entry, 160);
+                if !profile.is_empty() && !profiles.contains_key(&address) {
+                    profiles.insert(address, json!(profile));
                 }
             }
-            json!({"version": 1, "defaults": {"output": identifier(&raw["defaults"]["output"], 160), "input": identifier(&raw["defaults"]["input"], 160)}, "bluetoothProfiles": profiles})
+            while profiles.len() > 128 {
+                let oldest = profiles.keys().next().unwrap().clone();
+                profiles.shift_remove(&oldest);
+            }
+            value["defaults"] = json!({
+                "output": identifier(&raw["defaults"]["output"], 160),
+                "input": identifier(&raw["defaults"]["input"], 160),
+            });
+            value["bluetoothProfiles"] = Value::Object(profiles);
+            value
         }
         Kind::Rules => {
-            let rules = unique(
+            let rules = unique_last(
                 array(&raw["appRules"], 256).filter_map(|rule| {
                     let app = label(&rule["app"], 120).to_ascii_lowercase();
                     let target = identifier(&rule["target"], 160);
@@ -585,17 +650,21 @@ pub fn normalize(kind: Kind, raw: &Value) -> Value {
                 64,
             );
             let mut aliases = Map::new();
-            for (key, value) in raw["devices"]["aliases"]
+            for (key, entry) in raw["devices"]["aliases"]
                 .as_object()
                 .into_iter()
                 .flatten()
                 .take(256)
             {
                 let node = identifier(&json!(key), 160);
-                let label = label(value, 80);
-                if !node.is_empty() && !label.is_empty() && aliases.len() < 128 {
-                    aliases.entry(node).or_insert(json!(label));
+                let label = label(entry, 80);
+                if !node.is_empty() && !label.is_empty() && !aliases.contains_key(&node) {
+                    aliases.insert(node, json!(label));
                 }
+            }
+            while aliases.len() > 128 {
+                let oldest = aliases.keys().next().unwrap().clone();
+                aliases.shift_remove(&oldest);
             }
             let rule_keys: BTreeSet<String> = rules
                 .iter()
@@ -607,7 +676,7 @@ pub fn normalize(kind: Kind, raw: &Value) -> Value {
                     ))
                 })
                 .collect();
-            let pending = unique(
+            let pending = unique_last(
                 array(&raw["pendingDefaultRoutes"], 256).filter_map(|entry| {
                     let app = label(&entry["app"], 120).to_ascii_lowercase();
                     let direction = entry["direction"].as_str().unwrap_or("");
@@ -622,16 +691,30 @@ pub fn normalize(kind: Kind, raw: &Value) -> Value {
                 }),
                 64,
             );
-            let mut normalized = json!({"version": 1, "appRules": rules, "outputGroups": normalize_groups(&raw["outputGroups"]),
-                "devices": {"aliases": aliases, "favorites": strings(&raw["devices"]["favorites"],64), "hidden": strings(&raw["devices"]["hidden"],64)}});
-            if !pending.is_empty() {
-                normalized["pendingDefaultRoutes"] = Value::Array(pending);
+            value["appRules"] = Value::Array(rules);
+            value["outputGroups"] = Value::Array(normalize_groups(&raw["outputGroups"]));
+            value["devices"] = json!({
+                "aliases": aliases,
+                "favorites": strings(&raw["devices"]["favorites"], 64),
+                "hidden": strings(&raw["devices"]["hidden"], 64),
+            });
+            if pending.is_empty() {
+                if let Some(object) = value.as_object_mut() {
+                    object.shift_remove("pendingDefaultRoutes");
+                }
+            } else {
+                value["pendingDefaultRoutes"] = Value::Array(pending);
             }
-            normalized
+            value
         }
         Kind::Scenes => {
-            json!({"version": 1, "scenes": unique(array(&raw["scenes"], 96).filter_map(normalize_scene)
-            .map(|scene| (scene["name"].as_str().unwrap().into(), scene)), 24)})
+            value["scenes"] = Value::Array(unique_last(
+                array(&raw["scenes"], 96)
+                    .filter_map(normalize_scene)
+                    .map(|scene| (scene["name"].as_str().unwrap().into(), scene)),
+                24,
+            ));
+            value
         }
     }
 }
@@ -696,14 +779,26 @@ pub fn normalize_scene(raw: &Value) -> Option<Value> {
     if name.is_empty() {
         return None;
     }
-    let devices = unique(array(&raw["devices"], 256).filter_map(|device| {
-        let name = identifier(&device["name"], 160); let direction = device["direction"].as_str().unwrap_or("");
-        if name.is_empty() || require_direction(direction, false).is_err() { return None; }
-        Some((format!("{direction}:{name}"), json!({"name": name, "direction": direction,
-            "volume": number(&device["volume"], 1.0, 0.0, 1.5), "muted": direction == "input" && device["muted"] == true,
-            "balance": number(&device["balance"], 0.0, -1.0, 1.0)})))
-    }), 64);
-    let ports = unique(
+    let devices = unique_last(
+        array(&raw["devices"], 256).filter_map(|device| {
+            let name = identifier(&device["name"], 160);
+            let direction = device["direction"].as_str().unwrap_or("");
+            if name.is_empty() || require_direction(direction, false).is_err() {
+                return None;
+            }
+            // Restore explicit saved microphone mute states, while failing closed
+            // to muted if an input entry omits or corrupts its muted field.
+            let muted = direction == "input" && device.get("muted") != Some(&Value::Bool(false));
+            Some((
+                format!("{direction}:{name}"),
+                json!({"name": name, "direction": direction,
+            "volume": number(&device["volume"], 1.0, 0.0, 1.5), "muted": muted,
+            "balance": number(&device["balance"], 0.0, -1.0, 1.0)}),
+            ))
+        }),
+        64,
+    );
+    let ports = unique_last(
         array(&raw["ports"], 256).filter_map(|port| {
             let endpoint = identifier(&port["endpoint"], 160);
             let value = identifier(&port["value"], 160);
@@ -721,7 +816,7 @@ pub fn normalize_scene(raw: &Value) -> Option<Value> {
         }),
         64,
     );
-    let profiles = unique(
+    let profiles = unique_last(
         array(&raw["profiles"], 256).filter_map(|profile| {
             let card = identifier(&profile["card"], 160);
             let profile = identifier(&profile["profile"], 160);
@@ -822,15 +917,7 @@ mod tests {
         assert_eq!(label(&json!("\n Display   Name \t"), 80), "Display Name");
     }
     #[test]
-    fn compact_device_layout_is_an_opt_in_boolean_setting() {
-        assert_eq!(
-            normalize(Kind::Settings, &json!({}))["compactDevices"],
-            false
-        );
-        assert_eq!(
-            normalize(Kind::Settings, &json!({"compactDevices": "yes"}))["compactDevices"],
-            false
-        );
+    fn mixer_controls_are_opt_in_boolean_settings() {
         let directory = tempfile::tempdir().unwrap();
         let storage = Storage {
             directory: directory.path().into(),
@@ -843,11 +930,17 @@ mod tests {
                 params: json!({"key": key, "value": value}),
             })
         };
-        request("compactDevices", true).unwrap();
-        assert_eq!(
-            storage.read(Kind::Settings).unwrap()["compactDevices"],
-            true
-        );
+        for key in ["compactDevices", "wheelAdjustsSliders"] {
+            assert_eq!(normalize(Kind::Settings, &json!({}))[key], false);
+            assert_eq!(
+                normalize(Kind::Settings, &json!({(key): "yes"}))[key],
+                false
+            );
+            request(key, true).unwrap();
+            assert_eq!(storage.read(Kind::Settings).unwrap()[key], true);
+            request(key, false).unwrap();
+            assert_eq!(storage.read(Kind::Settings).unwrap()[key], false);
+        }
         assert!(request("unknownLayout", true).is_err());
     }
     #[test]
@@ -1075,5 +1168,38 @@ mod tests {
         symlink(directory.path().join("other"), &path).unwrap();
         assert!(storage.update(Kind::Settings, |_| Ok(())).is_err());
         assert!(!directory.path().join("other").exists());
+    }
+    #[test]
+    fn preferences_preserve_companion_fields_and_validate_macs() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Storage {
+            directory: directory.path().into(),
+        };
+        let path = directory.path().join(Kind::Preferences.filename());
+        std::fs::write(
+            &path,
+            r#"{"version":1,"bluetoothAudioPolicies":{"aabbccddeeff":{"mode":"a2dp"}}}"#,
+        )
+        .unwrap();
+        let req = Request {
+            version: 1,
+            id: "1".into(),
+            method: "preferences.profile".into(),
+            params: json!({"address": "AA:BB:CC:DD:EE:FF", "profile": "a2dp-sink"}),
+        };
+        storage.handle(&req).unwrap();
+        let stored = storage.read(Kind::Preferences).unwrap();
+        assert_eq!(stored["bluetoothProfiles"]["aabbccddeeff"], "a2dp-sink");
+        assert_eq!(
+            stored["bluetoothAudioPolicies"]["aabbccddeeff"]["mode"],
+            "a2dp"
+        );
+        let bad = Request {
+            version: 1,
+            id: "2".into(),
+            method: "preferences.profile".into(),
+            params: json!({"address": "bad-AA:BB:CC:DD:EE:FF-junk", "profile": "a2dp-sink"}),
+        };
+        assert_eq!(storage.handle(&bad).unwrap_err().code, "invalid_params");
     }
 }

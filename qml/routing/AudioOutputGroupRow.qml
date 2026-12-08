@@ -2,6 +2,7 @@ import QtQuick
 import qs.Ui
 import qs.Commons
 import qs.Commons as Commons
+import "../components"
 
 CursorSurface {
   id: root
@@ -16,6 +17,7 @@ CursorSurface {
   required property bool busy
   property bool memberVolumeBusy: false
   property real volumeMaximum: 1
+  property bool wheelAdjustsSliders: false
   property color urgent: Commons.Color.urgent
   property string fontFamily: Style.font.family
 
@@ -41,8 +43,12 @@ CursorSurface {
   }
   function adjustMember(index, direction) {
     var descriptor = memberLevels[index - 1]
-    if (!descriptor || !descriptor.connected || memberVolumeBusy) return
-    var volume = Number(descriptor.node.audio.volume)
+    if (!descriptor || !descriptor.connected || memberVolumeBusy || !descriptor.node) return
+    var volume = NaN
+    try {
+      if (descriptor.node.ready !== true || !descriptor.node.audio) return
+      volume = Number(descriptor.node.audio.volume)
+    } catch (_error) { return }
     if (!isFinite(volume)) return
     memberVolumeMoved(descriptor.node,
       Math.max(0, Math.min(volumeMaximum, volume + direction * 0.05)))
@@ -53,10 +59,6 @@ CursorSurface {
     memberMenuReportedOpen = next
     menuToggled(next)
   }
-  function syncMemberValues() { memberSelect.values = root.members || [] }
-
-  onMembersChanged: syncMemberValues()
-  Component.onCompleted: syncMemberValues()
   Component.onDestruction: reportMemberMenu(false)
 
   Column {
@@ -101,11 +103,12 @@ CursorSurface {
         }
       }
 
-      MultiSelect {
+      AudioDropdown {
         id: memberSelect
         width: parent.width - groupLabels.width - deleteButton.width - parent.spacing * 2
         showLabel: false
-        values: []
+        multiple: true
+        values: root.members || []
         options: root.options
         triggerLabel: "Choose outputs"
         emptyText: "No physical outputs available"
@@ -116,12 +119,7 @@ CursorSurface {
         fontFamily: root.fontFamily
 
         onHovered: function(on) { if (on) root.cursorRequested() }
-        onChanged: function(values) {
-          root.membersChosen(values)
-          // The service commits transactionally. Retain the stored selection
-          // until the watched rules file confirms the new member set.
-          Qt.callLater(function() { memberSelect.values = root.members })
-        }
+        onSelectionChanged: function(values) { root.membersChosen(values) }
         onPopupOpenChanged: root.reportMemberMenu(popupOpen)
       }
 
@@ -191,6 +189,7 @@ CursorSurface {
           node: descriptor ? descriptor.node : null
           connected: !!descriptor && descriptor.connected === true
           maximum: root.volumeMaximum
+          wheelAdjustsSliders: root.wheelAdjustsSliders
           busy: root.memberVolumeBusy
           hasKeyboardCursor: root.hasCursor && root.keyboardControl === index + 1
           foreground: root.foreground
