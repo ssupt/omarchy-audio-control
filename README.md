@@ -28,7 +28,7 @@ For example:
 - Save a **Desk** scene with USB speakers and a desk microphone, and a
   **Headphones** scene for private listening; restore either setup from the
   advanced window.
-- With [Advanced Bluetooth Audio](https://github.com/ssupt/omarchy-bluetooth-audio),
+- With [Advanced Bluetooth Audio](https://github.com/luoshuu/omarchy-bluetooth-audio),
   let a headset reconnect without replacing your microphone: choose **Manual**
   or **Output** under **Audio on connect** for that device.
 
@@ -89,7 +89,7 @@ and reload the plugin. Manual binary replacement after each update is no
 longer needed.
 
 ```bash
-omarchy plugin add https://github.com/ssupt/omarchy-audio-control.git --enable
+omarchy plugin add https://github.com/luoshuu/omarchy-audio-control.git --enable
 ```
 
 Update or remove it:
@@ -162,4 +162,4 @@ service verifies the live endpoint and reports the outcome. Both plugins share
 Coordinate releases when changing that shared contract.
 
 [MIT license](LICENSE), matching Omarchy's original audio widget.
-More plugins: [omarchy-plugins](https://github.com/ssupt/omarchy-plugins).
+More plugins: [omarchy-plugins](https://github.com/luoshuu/omarchy-plugins).
