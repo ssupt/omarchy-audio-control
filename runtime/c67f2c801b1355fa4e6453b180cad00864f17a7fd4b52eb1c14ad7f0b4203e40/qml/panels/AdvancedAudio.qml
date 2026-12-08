@@ -1144,8 +1144,7 @@ Item {
               }
 
               Column {
-                width: Math.max(0, parent.width - headerIcon.width - closeButton.width
-                  - parent.spacing * 2)
+                width: Math.max(0, parent.width - headerIcon.width - parent.spacing)
                 spacing: Style.space(3)
 
                 Text {
@@ -1166,18 +1165,6 @@ Item {
                   font.pixelSize: Style.font.bodySmall
                   wrapMode: Text.WordWrap
                 }
-              }
-
-              PanelActionButton {
-                id: closeButton
-                iconText: "󰅖"
-                tooltipText: "Close"
-                foreground: root.foreground
-                fontFamily: root.fontFamily
-                fontSize: Style.font.heading
-                size: Math.round(Style.space(28)) | 1
-                anchors.top: parent.top
-                onClicked: root.requestClose()
               }
             }
 

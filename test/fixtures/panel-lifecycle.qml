@@ -92,9 +92,11 @@ ShellRoot {
     if (!outputGroup || !device) return false
     var nameField = descendants(outputGroup).find(item => item.placeholderText === "Group name")
     var aliasField = descendants(device).find(item => item.placeholderText === "Custom name")
-    var closeButton = descendants(advancedWindow).find(item => item.tooltipText === "Close")
-    if (!check(nameField && aliasField && closeButton, "Corner style test controls are missing")) return false
-    var themed = [nameField.background, aliasField.background, closeButton,
+    var actionButton = descendants(device).find(item => item.tooltipText === "Rename device")
+    if (!check(!descendants(advancedWindow).some(item => item.tooltipText === "Close"),
+        "Advanced window should rely on the Omarchy titlebar instead of a duplicate close button")) return false
+    if (!check(nameField && aliasField && actionButton, "Corner style test controls are missing")) return false
+    var themed = [nameField.background, aliasField.background, actionButton,
       menu.parent, menu.background, search.background, pickerList.itemAtIndex(pickerList.currentIndex)]
     slider.meterEnabled = true
     slider.meterLevel = 0.6
