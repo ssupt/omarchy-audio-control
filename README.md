@@ -24,8 +24,8 @@ Common setups:
 <table>
   <tr><th>Quick mixer</th><th>Advanced window</th></tr>
   <tr>
-    <td valign="top"><a href="screenshot-mixer.png"><img src="screenshot-mixer.png" width="348" alt="Quick mixer showing output, microphone, and application volume controls"></a></td>
-    <td valign="top"><a href="screenshot-advanced.png"><img src="screenshot-advanced.png" width="684" alt="Advanced window showing device profiles, balance, microphone test, and settings tabs"></a></td>
+    <td valign="top"><a href="screenshot-mixer.png"><img src="screenshot-mixer.png" width="380" alt="Quick mixer showing scenes, compact output and microphone pickers, and per-application sliders"></a></td>
+    <td valign="top"><a href="screenshot-advanced.png"><img src="screenshot-advanced.png" width="688" alt="Advanced window showing device profiles, mixer controls, balance, microphone test, and hardware PCM format"></a></td>
   </tr>
 </table>
 
