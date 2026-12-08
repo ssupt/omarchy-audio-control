@@ -19,9 +19,18 @@ BINARY = Path(sys.argv[1]).resolve()
 
 
 def stop(process):
+    if process.stdout is not None:
+        try:
+            process.stdout.close()
+        except OSError:
+            pass
     if process.poll() is None:
         process.terminate()
-        process.wait(timeout=5)
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
 
 
 with tempfile.TemporaryDirectory(prefix='audio-routing-') as temporary, ExitStack() as cleanup:

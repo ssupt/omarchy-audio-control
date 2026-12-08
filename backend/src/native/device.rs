@@ -37,20 +37,16 @@ impl OwnedDevice {
         }
     }
     pub fn info(&mut self, snapshot: &mut Device, info: &pw::device::DeviceInfoRef) {
-        if info
-            .change_mask()
-            .contains(pw::device::DeviceChangeMask::PROPS)
-        {
+        let change_mask =
+            pw::device::DeviceChangeMask::from_bits_truncate(info.as_raw().change_mask);
+        if change_mask.contains(pw::device::DeviceChangeMask::PROPS) {
             if info.props().is_some() {
                 snapshot.properties = copy_props(info.props());
             }
         } else if snapshot.properties.is_empty() {
             snapshot.properties = copy_props(info.props());
         }
-        if info
-            .change_mask()
-            .contains(pw::device::DeviceChangeMask::PARAMS)
-        {
+        if change_mask.contains(pw::device::DeviceChangeMask::PARAMS) {
             snapshot.profile_writable = info.params().iter().any(|p| {
                 p.id() == spa::param::ParamType::Profile
                     && p.flags().bits() & spa::sys::SPA_PARAM_INFO_WRITE != 0
@@ -59,24 +55,54 @@ impl OwnedDevice {
                 p.id() == spa::param::ParamType::Route
                     && p.flags().bits() & spa::sys::SPA_PARAM_INFO_WRITE != 0
             });
-            for id in PARAMS {
-                let flags = info
-                    .params()
-                    .iter()
-                    .find(|p| p.id().as_raw() == id)
-                    .map(|p| p.flags().bits());
-                if self.flags.get(&id).copied() != flags {
-                    match flags {
-                        Some(flags) => {
-                            self.flags.insert(id, flags);
-                        }
-                        None => {
-                            self.flags.remove(&id);
+            let mut any_flag_changed = false;
+            let mut seen = BTreeSet::new();
+            for p in info.params().iter().take(64) {
+                let id = p.id().as_raw();
+                let flags = p.flags().bits();
+                seen.insert(id);
+                if self.flags.get(&id).copied() != Some(flags) {
+                    any_flag_changed = true;
+                    self.flags.insert(id, flags);
+                    if PARAMS.contains(&id) {
+                        self.dirty.insert(id);
+                        if id != spa::sys::SPA_PARAM_Route {
+                            snapshot.catalog_ready = false;
                         }
                     }
+                }
+            }
+            let removed: Vec<u32> = self
+                .flags
+                .keys()
+                .copied()
+                .filter(|id| !seen.contains(id))
+                .collect();
+            for id in removed {
+                any_flag_changed = true;
+                self.flags.remove(&id);
+                if PARAMS.contains(&id) {
                     self.dirty.insert(id);
                     if id != spa::sys::SPA_PARAM_Route {
                         snapshot.catalog_ready = false;
+                    }
+                }
+            }
+            if !any_flag_changed {
+                // Two rapid PipeWire updates can toggle SPA_PARAM_INFO_SERIAL
+                // twice before info() runs, or a device can emit PARAMS without
+                // toggling SERIAL. Re-enumerate readable tracked params only
+                // when PARAMS fired with no flag delta on any parameter.
+                for id in PARAMS {
+                    if self
+                        .flags
+                        .get(&id)
+                        .is_some_and(|f| f & spa::sys::SPA_PARAM_INFO_READ != 0)
+                    {
+                        self.dirty.insert(id);
+                        if id != spa::sys::SPA_PARAM_Route {
+                            snapshot.catalog_ready = false;
+                        }
                     }
                 }
             }
@@ -138,15 +164,15 @@ pub(super) fn refresh(
     graph: &Rc<RefCell<Graph>>,
     core: &pw::core::CoreRc,
     syncs: &Rc<RefCell<BTreeMap<i32, u32>>>,
-) {
+) -> bool {
     let mut proxies = proxies.borrow_mut();
     let mut graph = graph.borrow_mut();
     let (Some(device), Some(snapshot)) = (proxies.devices.get_mut(&id), graph.devices.get_mut(&id))
     else {
-        return;
+        return true;
     };
     if device.dirty.is_empty() || snapshot.param_request.is_some() {
-        return;
+        return true;
     }
     device.inflight = std::mem::take(&mut device.dirty);
     for &param in &device.inflight {
@@ -164,8 +190,15 @@ pub(super) fn refresh(
                 .enum_params(0, Some(spa::param::ParamType::from_raw(param)), 0, 256);
         }
     }
-    if let Ok(done) = core.sync(0) {
-        snapshot.param_request = Some(done.raw());
-        syncs.borrow_mut().insert(done.raw(), id);
+    match core.sync(0) {
+        Ok(done) => {
+            snapshot.param_request = Some(done.raw());
+            syncs.borrow_mut().insert(done.raw(), id);
+            true
+        }
+        Err(_) => {
+            device.dirty.append(&mut device.inflight);
+            false
+        }
     }
 }

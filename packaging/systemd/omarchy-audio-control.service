@@ -6,6 +6,7 @@ After=omarchy-audio-control.socket pipewire.service pipewire-pulse.service wirep
 
 [Service]
 Type=simple
+UMask=0077
 ExecStart="%h/.local/libexec/omarchy-audio-control/current/omarchy-audio-service"
 TimeoutStopSec=130
 RuntimeDirectory=omarchy-audio-control

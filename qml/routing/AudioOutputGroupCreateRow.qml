@@ -19,6 +19,7 @@ CursorSurface {
   signal createRequested()
   signal cursorRequested()
   signal menuToggled(bool open)
+  signal focusExited()
 
   property bool memberMenuReportedOpen: false
   readonly property bool nameFocused: groupNameField.activeFocus
@@ -72,6 +73,7 @@ CursorSurface {
       id: groupNameField
       width: Math.max(Style.space(150), parent.width * 0.28)
       text: root.groupName
+      maximumLength: 48
       placeholderText: "Group name"
       color: root.foreground
       placeholderTextColor: Qt.darker(root.foreground, 1.8)
@@ -92,7 +94,10 @@ CursorSurface {
         if (root.ready) root.createRequested()
         else if (memberSelect.enabled) memberSelect.toggle()
       }
-      Keys.onEscapePressed: groupNameField.focus = false
+      Keys.onEscapePressed: {
+        groupNameField.focus = false
+        root.focusExited()
+      }
       onActiveFocusChanged: if (activeFocus) root.cursorRequested()
     }
 

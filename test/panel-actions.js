@@ -34,7 +34,7 @@ function panel() {
     interactionErrorTimer: { restart() {}, stop() {} },
     audioService: {
       ready: true, busy: false, transactionBusy: false,
-      state: { generation: 'g', master: { hasOutput: true, hasInput: true, anyAudible: true, recordingActive: false, recordingMuted: false } },
+      snapshot: { generation: 'g', master: { hasOutput: true, hasInput: true, anyAudible: true, recordingActive: false, recordingMuted: false } },
       identityForNode(n) { return n && context.nodes.includes(n) ? { generation: 'g', id: n.id, serial: String(n.id) } : null },
       request(method, params, callback) { requests.push({ method, params, callback }) },
       changeNode(n, patch) { levels.push({ node: n, patch }); return context.nodes.includes(n) }
@@ -176,7 +176,7 @@ for (const action of ['toggleOutputMute', 'toggleInputMute', 'adjustVolume']) {
   p.outputMuted = true
   p.recordingApplicationCount = 1
   p.activeRecordingLabels = ['Recorder']
-  p.audioService.state.master = {
+  p.audioService.snapshot.master = {
     hasOutput: true, hasInput: true, anyAudible: true,
     recordingActive: true, recordingMuted: false
   }
@@ -192,7 +192,7 @@ for (const action of ['toggleOutputMute', 'toggleInputMute', 'adjustVolume']) {
   assert.equal(requests[1].params.scope, 'inputs')
   requests[1].callback({ outcome: 'applied' }, null)
   assert.equal(p.masterMutePending, false)
-  p.audioService.state.master = {
+  p.audioService.snapshot.master = {
     hasOutput: true, hasInput: true, anyAudible: false,
     recordingActive: true, recordingMuted: true
   }
@@ -215,8 +215,8 @@ for (const action of ['toggleOutputMute', 'toggleInputMute', 'adjustVolume']) {
   const output = node(1)
   const sent = [], acknowledged = []
   const serviceContext = {
-    Model, Protocol, ready: false, error: '', lastLevelError: '', state: {}, transactionBusy: false,
-    inFlightNodeChanges: {}, pendingNodeChanges: {}, activeTransactions: 0, nodeChangeEpoch: 0, client: null
+    Model, Protocol, ready: false, error: '', lastLevelError: '', snapshot: {}, transactionBusy: false,
+    inFlightNodeChanges: {}, pendingNodeChanges: {}, activeTransactions: 0, nodeChangeEpoch: 0, resetEpoch: 0, client: null
   }
   serviceContext.root = serviceContext
   vm.createContext(serviceContext)
@@ -229,7 +229,7 @@ for (const action of ['toggleOutputMute', 'toggleInputMute', 'adjustVolume']) {
       serviceContext.ready = value
       if (!value) serviceContext.clearNodeChanges()
     },
-    state: value => { serviceContext.state = value },
+    state: value => { serviceContext.snapshot = value },
     capacity: () => serviceContext.flushNodeChanges(),
     fault: message => { throw new Error('Unexpected protocol fault: ' + message) }
   })
@@ -418,7 +418,7 @@ for (const action of ['toggleOutputMute', 'toggleInputMute', 'adjustVolume']) {
     peakMonitor: { peak: 0 },
     service: {
       ready: true,
-      state: { microphone: { owner: 'mic-test-owner', state: 'idle', error: '' } },
+      snapshot: { microphone: { owner: 'mic-test-owner', state: 'idle', error: '' } },
       identityForNode(n) { return n === input ? { generation: 'g1', id: 2, serial: '2' } : null },
       request(method, params, callback) { requests.push({ method, params, callback }); return 'r' + requests.length }
     }
@@ -443,7 +443,7 @@ for (const action of ['toggleOutputMute', 'toggleInputMute', 'adjustVolume']) {
   assert.equal(mic.pending, true)
   assert.equal(requests.length, 1)
   assert.equal(requests[0].method, 'microphone.start')
-  mic.service.state.microphone = { owner: 'mic-test-owner', state: 'starting', error: '' }
+  mic.service.snapshot.microphone = { owner: 'mic-test-owner', state: 'starting', error: '' }
   assert.equal(mic.testState, 'starting')
 
   // Clicking Cancel while pending is still true must dispatch microphone.stop.
@@ -460,7 +460,7 @@ for (const action of ['toggleOutputMute', 'toggleInputMute', 'adjustVolume']) {
   // Start request returning cancelled must clear pending and leave no user-facing error.
   requests[1].callback({ stopping: true }, null)
   requests[0].callback(null, { code: 'cancelled', message: 'Microphone test was cancelled before starting' })
-  mic.service.state.microphone = { owner: 'mic-test-owner', state: 'idle', error: '' }
+  mic.service.snapshot.microphone = { owner: 'mic-test-owner', state: 'idle', error: '' }
   assert.equal(mic.pending, false)
   assert.equal(mic.testState, 'idle')
   assert.equal(mic.error, '')

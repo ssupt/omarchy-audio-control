@@ -11,6 +11,13 @@ source "$script_dir/.audio-common"
 preferences_file=${OMARCHY_AUDIO_PREFERENCES_FILE:-${XDG_CONFIG_HOME:-${HOME:?}/.config}/omarchy/audio-preferences.json}
 action=${1:-show}
 maximum_store_bytes=1048576
+active_temp_file=""
+trap '[[ -n ${active_temp_file:-} ]] && rm -f -- "$active_temp_file"' EXIT
+
+[[ $preferences_file == /* ]] || {
+  echo "Audio preferences path must be absolute" >&2
+  exit 1
+}
 
 usage() {
   echo "Usage: audio-preferences [show | set-default <output|input> <node-name> | set-profile <bluetooth-address> <profile>]" >&2
@@ -33,7 +40,7 @@ read_preferences() {
   elif jq -se 'length == 1 and (.[0] | type) == "object"
       and ((.[0] | has("version") | not)
         or (.[0].version == 1 and (.[0].version | tojson == "1")))' \
-      "$preferences_file" >/dev/null 2>&1; then
+      -- "$preferences_file" >/dev/null 2>&1; then
     jq -cs '
       def identifier($maximum):
         if type == "string" and length > 0 and length <= $maximum
@@ -42,7 +49,7 @@ read_preferences() {
       .[0]
       | (if (.defaults | type) == "object" then .defaults else {} end) as $defaults
       | (if (.bluetoothProfiles | type) == "object" then .bluetoothProfiles else {} end) as $profiles
-      | {
+      | . + {
           version: 1,
           defaults: {
             output: (($defaults.output // "") | identifier(160)),
@@ -54,13 +61,13 @@ read_preferences() {
               | (.value | identifier(160)) as $profile
               | select(($address | test("\\A[0-9a-f]{12}\\z")) and $profile != "")
               | {key: $address, value: $profile}][]) as $entry
-              ({}; if length >= 128 or has($entry.key) then .
-                else .[$entry.key] = $entry.value end)
+              ([]; if any(.[]; .key == $entry.key) then . else . + [$entry] end)
+            | .[-128:] | from_entries
           )
         }
-    ' "$preferences_file"
+    ' -- "$preferences_file"
   elif jq -se 'length == 1 and (.[0] | type) == "object"' \
-      "$preferences_file" >/dev/null 2>&1; then
+      -- "$preferences_file" >/dev/null 2>&1; then
     echo "Audio preferences use an unsupported schema version; refusing to overwrite them" >&2
     return 1
   else
@@ -82,7 +89,7 @@ write_preferences() {
   local filter=$1
   shift
 
-  local preferences_dir resolved_dir target_file lock_file temporary_file
+  local preferences_dir resolved_dir target_file lock_file
   preferences_dir=$(dirname -- "$preferences_file")
   mkdir -p -- "$preferences_dir"
   resolved_dir=$(readlink -f -- "$preferences_dir") || {
@@ -95,28 +102,27 @@ write_preferences() {
     "Audio preferences are busy; try again" || return 1
   preferences_file=$target_file
 
-  temporary_file=$(mktemp "$resolved_dir/.audio-preferences.XXXXXX")
-  trap 'rm -f -- "$temporary_file"' EXIT
-  if ! read_preferences | jq "$@" "$filter" >"$temporary_file"; then
-    rm -f -- "$temporary_file"
-    trap - EXIT
+  active_temp_file=$(mktemp -- "$resolved_dir/.audio-preferences.XXXXXX")
+  if ! read_preferences | jq -c "$@" "$filter" >"$active_temp_file"; then
+    rm -f -- "$active_temp_file"
+    active_temp_file=""
     return 1
   fi
-  if (( $(stat -c %s -- "$temporary_file" 2>/dev/null || printf '%s' "$((maximum_store_bytes + 1))") > maximum_store_bytes )); then
+  if (( $(stat -c %s -- "$active_temp_file" 2>/dev/null || printf '%s' "$((maximum_store_bytes + 1))") > maximum_store_bytes )); then
     echo "Audio preferences exceed the maximum size; refusing to write them" >&2
-    rm -f -- "$temporary_file"
-    trap - EXIT
+    rm -f -- "$active_temp_file"
+    active_temp_file=""
     return 1
   fi
   if [[ -L $target_file || (-e $target_file && ! -f $target_file) ]]; then
     echo "Audio preferences are not stored in a regular file" >&2
-    rm -f -- "$temporary_file"
-    trap - EXIT
+    rm -f -- "$active_temp_file"
+    active_temp_file=""
     return 1
   fi
-  chmod 600 "$temporary_file"
-  mv -f -- "$temporary_file" "$target_file"
-  trap - EXIT
+  chmod 600 -- "$active_temp_file"
+  mv -f -- "$active_temp_file" "$target_file"
+  active_temp_file=""
 }
 
 case "$action" in
@@ -136,8 +142,9 @@ case "$action" in
     ;;
   set-profile)
     (( $# == 3 )) || usage
-    address=${2,,}
-    address=${address//[^0-9a-f]/}
+    raw_address=${2,,}
+    [[ $raw_address =~ ^([0-9a-f]{12}|([0-9a-f]{2}[:_-]){5}[0-9a-f]{2})$ ]] || usage
+    address=${raw_address//[:_-]/}
     profile=$(validate_identifier "$3" 160) || usage
     [[ $address =~ ^[0-9a-f]{12}$ && -n $profile ]] || usage
     write_preferences \

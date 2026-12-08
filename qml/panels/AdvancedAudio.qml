@@ -40,7 +40,14 @@ Item {
     nodes: root.pipewireNodes
     onRulesChanged: root.clampCursor()
     onWriteFinished: function(success) {
-      if (!success) root.showRoutingStatus(rulesStore.error, true)
+      if (!success) {
+        root.pendingRuleAppMessage = ""
+        root.showRoutingStatus(rulesStore.error, true)
+      } else if (root.pendingRuleAppMessage !== "") {
+        var message = root.pendingRuleAppMessage
+        root.pendingRuleAppMessage = ""
+        root.showRoutingStatus(message, false)
+      }
     }
   }
   AudioOutputGroupsController {
@@ -84,11 +91,21 @@ Item {
   property bool quickPanelProxyOpen: false
   property bool windowRuleReady: false
   property bool recoveryConfirmOpen: false
+  property bool destroying: false
+  property string pendingRuleAppMessage: ""
   readonly property bool opened: window.visible
+
+  Component.onDestruction: {
+    destroying = true
+    windowRuleProc.running = false
+    sceneStatusTimer.stop()
+    outputGroupStatusTimer.stop()
+    routingStatusTimer.stop()
+  }
 
   property var audioCards: []
   property var audioPorts: []
-  readonly property bool profilesLoaded: !!service && service.ready && service.state.catalogReady === true
+  readonly property bool profilesLoaded: !!service && service.ready && service.snapshot.catalogReady === true
   readonly property bool bluetoothAutoSwitch: policy.settings["bluetooth.autoswitch-to-headset-profile"] === true
   readonly property bool bluetoothAutoSwitchLoaded: policy.loaded && Model.hasOwn(policy.settings, "bluetooth.autoswitch-to-headset-profile")
   readonly property string bluetoothProfilePreference: policy.settings["bluetooth.profile-preference"] || "quality"
@@ -96,6 +113,7 @@ Item {
   readonly property var audioScenes: service && service.stores.scenes ? service.stores.scenes.scenes : []
   readonly property bool scenesLoaded: !!service && service.ready && !!service.stores.scenes
   readonly property bool settingsLoaded: !!service && service.ready && !!service.stores.settings
+  onSettingsLoadedChanged: if (settingsLoaded) enforceOutputVolumeLimit()
   readonly property bool preferencesLoaded: !!service && service.ready && !!service.stores.preferences
   readonly property var audioRules: rulesStore.rules
   property string newRuleApp: ""
@@ -131,12 +149,31 @@ Item {
   readonly property string pendingPolicyKey: policy.pendingKey
   readonly property string policyError: policy.error
   readonly property string error: {
+    if (!service || !service.ready) {
+      return service && service.error ? String(service.error) : "Audio service is unavailable"
+    }
+    var serviceError = service.error ? String(service.error) : ""
+    var automationError = service.snapshot && service.snapshot.automationError
+      ? String(service.snapshot.automationError) : ""
+    var storeErr = ""
+    if (service.storeErrors) {
+      var storeKeys = activeTab === 3 ? ["scenes", "preferences", "settings"]
+        : (activeTab === 4 ? ["rules", "preferences", "settings"]
+          : ["settings", "preferences", "rules", "scenes"])
+      for (var s = 0; s < storeKeys.length; s++) {
+        var entry = service.storeErrors[storeKeys[s]]
+        if (entry && entry.message) { storeErr = String(entry.message); break }
+      }
+    }
     var errors = activeTab === 0
-      ? [profileSetError, portSetError, settingsSaveError, settingsFormatError]
+      ? [serviceError, profileSetError, portSetError, settingsSaveError, storeErr]
       : (activeTab === 1
-        ? [profileSetError, policyError]
+        ? [serviceError, profileSetError, policyError, storeErr]
         : (activeTab === 2
-          ? [settingsSaveError, settingsFormatError, policyError] : []))
+          ? [serviceError, settingsSaveError, policyError, storeErr]
+          : (activeTab === 4
+            ? [serviceError, automationError, storeErr]
+            : [serviceError, storeErr, automationError])))
     for (var i = 0; i < errors.length; i++) if (errors[i] !== "") return errors[i]
     return ""
   }
@@ -245,16 +282,24 @@ Item {
 
   function toggleQuickPanel() {
     var hostBar = shell ? shell.bar : null
-    if (!hostBar || typeof hostBar.isBarWidgetOpen !== "function"
-        || typeof hostBar.summonBarWidget !== "function"
-        || typeof hostBar.hideBarWidget !== "function") return false
-
-    var id = pluginId()
-    var wasOpen = hostBar.isBarWidgetOpen(id) === true
-    var changed = wasOpen ? hostBar.hideBarWidget(id) : hostBar.summonBarWidget(id)
-    if (changed !== true) return false
-    quickPanelProxyOpen = !wasOpen
-    return true
+    if (hostBar && typeof hostBar.isBarWidgetOpen === "function"
+        && typeof hostBar.summonBarWidget === "function"
+        && typeof hostBar.hideBarWidget === "function") {
+      var id = pluginId()
+      var wasOpen = hostBar.isBarWidgetOpen(id) === true
+      var changed = wasOpen ? hostBar.hideBarWidget(id) : hostBar.summonBarWidget(id)
+      if (changed !== true) return false
+      quickPanelProxyOpen = !wasOpen
+      return true
+    }
+    if (service && typeof service.toggleQuickPanel === "function" && service.toggleQuickPanel()) {
+      Qt.callLater(function() {
+        if (!root.openRequested && root.shell && typeof root.shell.hide === "function")
+          root.shell.hide(root.pluginId())
+      })
+      return true
+    }
+    return false
   }
 
   function open(payloadJson) {
@@ -361,6 +406,8 @@ Item {
   }
 
   function enforceOutputVolumeLimit() {
+    if (!settingsLoaded || (service && service.storeErrors && service.storeErrors.settings))
+      return
     if (outputOverdrive || audioMutationBusy || !mutableAudioNode(outputDevice)) return
     try {
       var volume = Number(outputDevice.audio.volume)
@@ -436,6 +483,7 @@ Item {
     audioControlWritePending = true
     settingsSaveError = ""
     service.request("settings.set", { key: key, value: value }, function(_result, failure) {
+      if (root.destroying) return
       root.audioControlWritePending = false
       root.settingsSaveError = failure ? failure.message : ""
     })
@@ -758,6 +806,7 @@ Item {
     profileSetError = ""
     profileSetPending = true
     service.request("profile.set", { identity: card.identity, profile: profile }, function(result, failure) {
+      if (root.destroying) return
       root.profileSetPending = false
       root.profileSetError = failure ? failure.message : (result && result.message ? result.message : "")
     }, { timeout: 100000 })
@@ -768,6 +817,7 @@ Item {
     portSetError = ""
     portSetPending = true
     service.request("port.set", { identity: port.identity, port: value }, function(_result, failure) {
+      if (root.destroying) return
       root.portSetPending = false
       root.portSetError = failure ? failure.message : ""
     }, { timeout: 15000 })
@@ -787,6 +837,7 @@ Item {
     id: windowRuleProc
     command: runtime.scriptCommand("prepare-advanced-window")
     onExited: function(_exitCode) {
+      if (root.destroying) return
       // The placement helper below remains a fallback if Hyprland rejected
       // the pre-map rule. Do not leave the settings inaccessible on another
       // compositor merely because it has no Hyprland rule API.
@@ -807,6 +858,7 @@ Item {
     onCaptureFinished: function(scene) {
       root.sceneWritePending = true
       root.service.request("scenes.save", { name: scene.name, scene: scene }, function(_result, error) {
+        if (root.destroying) return
         root.sceneWritePending = false
         root.showSceneStatus((error ? "Could not save" : "Saved") + " scene '" + scene.name + "'", !!error)
       })
@@ -886,6 +938,7 @@ Item {
     sceneStatus = ""
     sceneWritePending = true
     service.request("scenes.delete", { name: scene.name }, function(_result, error) {
+      if (root.destroying) return
       root.sceneWritePending = false
       if (error) root.showSceneStatus("Could not delete the scene", true)
     })
@@ -1017,6 +1070,8 @@ Item {
     FocusScope {
       anchors.fill: parent
       focus: true
+      LayoutMirroring.enabled: Qt.application.layoutDirection === Qt.RightToLeft
+      LayoutMirroring.childrenInherit: true
 
       HoverHandler {
         // Scrolling content under a still pointer must not claim the cursor.
@@ -1402,7 +1457,7 @@ Item {
                   onPreferenceSelected: function(value) { root.setBluetoothProfilePreference(value) }
                   onMenuToggled: function(open) {
                     root.updateProfileMenu(open)
-                    if (!open) Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+                    if (!open && window.visible) Qt.callLater(function() { keyCatcher.forceActiveFocus() })
                   }
                 }
               }
@@ -1618,7 +1673,7 @@ Item {
                 Text {
                   textFormat: Text.PlainText
                   width: parent.width
-                  text: "Scenes snapshot defaults, device volume, microphone mute, balance, ports, and card profiles so you can restore the whole setup at once. Applying a scene unmutes its captured outputs."
+                  text: "Scenes snapshot defaults, device volume, microphone mute, balance, ports, and card profiles so you can restore the whole setup at once. Applying a scene unmutes captured outputs and restores saved microphone mute states."
                   color: Qt.darker(root.foreground, 1.35)
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.bodySmall
@@ -1784,8 +1839,9 @@ Item {
                   onCursorRequested: root.setCursor(root.outputGroupCreateIndex)
                   onMenuToggled: function(open) {
                     root.updateProfileMenu(open)
-                    if (!open) Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+                    if (!open && window.visible) Qt.callLater(function() { keyCatcher.forceActiveFocus() })
                   }
+                  onFocusExited: if (window.visible) Qt.callLater(function() { keyCatcher.forceActiveFocus() })
                 }
 
                 Repeater {
@@ -2020,9 +2076,13 @@ Item {
                       onChanged: function(value) {
                         if (value === "") return
                         var direction = rulesStore.directionForTarget(value)
+                        var app = root.newRuleApp
+                        root.pendingRuleAppMessage = "Pinned '" + app + "'"
                         if (direction === "" || !root.runRuleWrite(
-                            ["set-app", root.newRuleApp, direction, value])) return
-                        root.showRoutingStatus("Pinned '" + root.newRuleApp + "'", false)
+                            ["set-app", app, direction, value])) {
+                          root.pendingRuleAppMessage = ""
+                          return
+                        }
                         root.newRuleApp = ""
                       }
                       onPopupOpenChanged: {
@@ -2421,7 +2481,7 @@ Item {
                     id: microphoneTestRow
                     width: parent.width
                     deviceLabel: root.nodeLabel(root.inputDevice)
-                    state: microphoneTest.testState
+                    testState: microphoneTest.testState
                     secondsRemaining: microphoneTest.secondsRemaining
                     level: microphoneTest.level
                     microphoneMuted: root.inputDeviceMuted
@@ -2493,7 +2553,10 @@ Item {
                         && root.selectedIndex === rowIndex
                       onHasCursorChanged: if (hasCursor) root.ensureCursorVisible(pcmRow)
                       onCursorRequested: root.setCursor(rowIndex)
-                      onMenuToggled: function(open) { root.updateProfileMenu(open) }
+                      onMenuToggled: function(open) {
+                        root.updateProfileMenu(open)
+                        if (!open && window.visible) Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+                      }
                       onPortSelected: function(value) { pcm.choose(modelData, value) }
                       onResetRequested: pcm.choose(modelData, "auto")
                     }

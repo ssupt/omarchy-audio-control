@@ -339,7 +339,10 @@ function sanitizeSceneString(value, fallback, maximumLength) {
   text = text.replace(/[\u0000-\u001f\u007f-\u009f\u200e\u200f\u2028-\u202e\u2066-\u2069]/g, " ")
     .replace(/ +/g, " ").trim()
   if (text === "") return fallback
-  if (maximumLength && text.length > maximumLength) text = text.substring(0, maximumLength)
+  if (maximumLength) {
+    var chars = Array.from(text)
+    if (chars.length > maximumLength) text = chars.slice(0, maximumLength).join("")
+  }
   return text
 }
 
@@ -694,8 +697,8 @@ function normalizeAudioDiagnostics(parsed) {
   var defaults = parsed.defaults && typeof parsed.defaults === "object"
     ? parsed.defaults : {}
   value.defaults = {
-    output: sanitizeSceneString(defaults.output, "", 240),
-    input: sanitizeSceneString(defaults.input, "", 240)
+    output: sanitizeIdentifier(defaults.output, 240),
+    input: sanitizeIdentifier(defaults.input, 240)
   }
 
   var rawServices = Array.isArray(parsed.services) ? parsed.services : []
@@ -871,9 +874,9 @@ function outputVolumeNode(nodes, selected, outputs) {
 function audioProfileLabel(profile, bluetooth) {
   if (!profile) return "Unknown"
   if (profile.value === "off") return "Off"
-  if (!bluetooth) return String(profile.label || profile.value)
+  var description = sanitizeSceneString(profile.label || profile.value, "Unknown", 160)
+  if (!bluetooth) return description
 
-  var description = String(profile.label || profile.value)
   var codecMatch = description.match(/codec\s+([^\)]+)/i)
   var codec = codecMatch ? codecMatch[1].toUpperCase() : ""
   if (codec === "MSBC") codec = "mSBC"

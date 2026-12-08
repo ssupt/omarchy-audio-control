@@ -43,8 +43,12 @@ CursorSurface {
   }
   function adjustMember(index, direction) {
     var descriptor = memberLevels[index - 1]
-    if (!descriptor || !descriptor.connected || memberVolumeBusy) return
-    var volume = Number(descriptor.node.audio.volume)
+    if (!descriptor || !descriptor.connected || memberVolumeBusy || !descriptor.node) return
+    var volume = NaN
+    try {
+      if (descriptor.node.ready !== true || !descriptor.node.audio) return
+      volume = Number(descriptor.node.audio.volume)
+    } catch (_error) { return }
     if (!isFinite(volume)) return
     memberVolumeMoved(descriptor.node,
       Math.max(0, Math.min(volumeMaximum, volume + direction * 0.05)))

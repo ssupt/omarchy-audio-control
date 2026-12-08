@@ -273,6 +273,19 @@ ShellRoot {
             "The output group dropdown did not retain both choices")) return
         pointer.mouseClick(wheelWindow.contentItem, 8, 320)
         if (!root.check(!root.picker.popupOpen, "Clicking outside did not dismiss the dropdown")) return
+        root.picked = ""
+        root.picker.multiple = false
+        root.picker.options = []
+        root.picker.open()
+      } else if (root.phase === 12) {
+        var emptyMenu = pointer.findChild(root.picker, "audioDropdownPopup")
+        if (!emptyMenu.opened) return
+        pointer.keyClick(Qt.Key_Down)
+        pointer.keyClick(Qt.Key_Home)
+        pointer.keyClick(Qt.Key_Return)
+        if (!root.check(root.picked === "",
+            "Empty dropdown committed an undefined choice: " + root.picked)) return
+        root.picker.close()
         console.log("PANEL_LIFECYCLE_SUCCESS")
         Qt.quit()
       }

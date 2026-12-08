@@ -15,7 +15,9 @@ Item {
   readonly property bool loaded: !!service && service.ready && !!service.stores
   property string error: ""
   property bool writing: false
+  property bool destroying: false
   readonly property bool busy: writing || (!!service && service.transactionBusy)
+  Component.onDestruction: destroying = true
 
   readonly property var nodeGroups: Model.classifyAudioNodes(nodes)
   readonly property var sinks: nodeGroups.sinks
@@ -165,8 +167,8 @@ Item {
     var virtualInfo = liveTargetInfo(group.sink)
     if (virtualInfo.count !== 1 || virtualInfo.direction !== "playback")
       return base + " · restoring…"
-    var pending = service && service.state && Array.isArray(service.state.pendingGroups)
-      ? service.state.pendingGroups : []
+    var pending = service && service.snapshot && Array.isArray(service.snapshot.pendingGroups)
+      ? service.snapshot.pendingGroups : []
     if (pending.indexOf(group.id) !== -1)
       return base + " · update pending while in use"
     return base
@@ -354,6 +356,7 @@ Item {
     error = ""
     writing = true
     service.request(method, params, function(_result, failure) {
+      if (root.destroying) return
       root.writing = false
       root.error = failure ? failure.message : ""
       root.writeFinished(!failure)

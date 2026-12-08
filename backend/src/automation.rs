@@ -113,7 +113,32 @@ pub fn group_signature(graph: &Graph, rules: &Value) -> String {
             json!([n.id, default.as_deref() == Some(&n.name), consumers])
         })
         .collect();
-    json!([graph.generation, nodes, rules["outputGroups"], usage]).to_string()
+    let slave_links: Vec<_> = graph
+        .nodes
+        .values()
+        .filter(|n| {
+            class(n) == "Stream/Output/Audio" && n.name.starts_with("output.omarchy_audio_group_")
+        })
+        .map(|n| {
+            let targets: Vec<_> = graph
+                .links
+                .values()
+                .filter(|l| {
+                    l.output_node == n.id && matches!(l.state.as_str(), "Active" | "Paused")
+                })
+                .map(|l| l.input_node)
+                .collect();
+            json!([n.id, targets])
+        })
+        .collect();
+    json!([
+        graph.generation,
+        nodes,
+        rules["outputGroups"],
+        usage,
+        slave_links
+    ])
+    .to_string()
 }
 pub struct PlannedRoute {
     pub key: String,

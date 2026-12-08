@@ -73,63 +73,80 @@ impl Service {
             .native
             .as_ref()
             .ok_or_else(|| Failure::new("disconnected", "Native audio is unavailable"))?;
-        let _transaction = self.transaction().await?;
-        self.set_busy_for(true, "node.audio");
-        let _busy = Busy(self);
-        let graph = native.snapshot();
-        let params = if request.method == "node.audio" {
-            request.params::<NodeAudio>()?
+        enum Parsed {
+            Audio(NodeAudio),
+            Level(NodeLevel),
+        }
+        let parsed = if request.method == "node.audio" {
+            Parsed::Audio(request.params::<NodeAudio>()?)
         } else {
             let level = request.params::<NodeLevel>()?;
-            let node = native::validate_identity(&graph, &level.identity)?;
-            let mut volumes = node.audio.volumes.clone();
             if let Some(volume) = level.volume {
                 if !volume.is_finite() || !(0.0..=1.5).contains(&volume) {
                     return Err(Failure::new("invalid_params", "Invalid volume"));
-                }
-                let peak = volumes.iter().copied().fold(0.0, f64::max);
-                for value in &mut volumes {
-                    *value = if peak > 0.0 {
-                        *value / peak * volume
-                    } else {
-                        volume
-                    };
                 }
             }
             if let Some(balance) = level.balance {
                 if !balance.is_finite() || !(-1.0..=1.0).contains(&balance) {
                     return Err(Failure::new("invalid_params", "Invalid balance"));
                 }
-                let pair = node
-                    .audio
-                    .channels
-                    .iter()
-                    .position(|c| *c == 3)
-                    .zip(node.audio.channels.iter().position(|c| *c == 4))
-                    .or({
-                        if volumes.len() == 2 {
-                            Some((0, 1))
+            }
+            Parsed::Level(level)
+        };
+        let _transaction = self.transaction().await?;
+        self.set_busy_for(true, "node.audio");
+        let _busy = Busy(self);
+        let _external_lock = FileLock::mutation().await?;
+        let graph = native.snapshot();
+        let params = match parsed {
+            Parsed::Audio(audio) => audio,
+            Parsed::Level(level) => {
+                let node = native::validate_identity(&graph, &level.identity)?;
+                let mut volumes = node.audio.volumes.clone();
+                if let Some(volume) = level.volume {
+                    let peak = volumes.iter().copied().fold(0.0, f64::max);
+                    for value in &mut volumes {
+                        *value = if peak > 0.0 {
+                            *value / peak * volume
+                        } else {
+                            volume
+                        };
+                    }
+                }
+                if let Some(balance) = level.balance {
+                    let pair = node
+                        .audio
+                        .channels
+                        .iter()
+                        .position(|c| *c == 3)
+                        .zip(node.audio.channels.iter().position(|c| *c == 4))
+                        .or({
+                            if volumes.len() == 2 {
+                                Some((0, 1))
+                            } else {
+                                None
+                            }
+                        });
+                    let (left, right) = pair
+                        .filter(|(l, r)| *l < volumes.len() && *r < volumes.len())
+                        .ok_or_else(|| {
+                            Failure::new("unsupported", "Node has no stereo channels")
+                        })?;
+                    let peak = volumes[left].max(volumes[right]);
+                    volumes[left] = peak * if balance > 0.0 { 1.0 - balance } else { 1.0 };
+                    volumes[right] = peak * if balance < 0.0 { 1.0 + balance } else { 1.0 };
+                }
+                NodeAudio {
+                    identity: level.identity,
+                    patch: AudioPatch {
+                        muted: level.muted,
+                        volumes: if level.volume.is_some() || level.balance.is_some() {
+                            Some(volumes)
                         } else {
                             None
-                        }
-                    });
-                let (left, right) = pair
-                    .filter(|(l, r)| *l < volumes.len() && *r < volumes.len())
-                    .ok_or_else(|| Failure::new("unsupported", "Node has no stereo channels"))?;
-                let peak = volumes[left].max(volumes[right]);
-                volumes[left] = peak * if balance > 0.0 { 1.0 - balance } else { 1.0 };
-                volumes[right] = peak * if balance < 0.0 { 1.0 + balance } else { 1.0 };
-            }
-            NodeAudio {
-                identity: level.identity,
-                patch: AudioPatch {
-                    muted: level.muted,
-                    volumes: if level.volume.is_some() || level.balance.is_some() {
-                        Some(volumes)
-                    } else {
-                        None
+                        },
                     },
-                },
+                }
             }
         };
         let node = native::validate_identity(&graph, &params.identity)?;
@@ -172,19 +189,19 @@ impl Service {
         }
         let stream_mute =
             crate::routing::stream_direction(node).is_some() && params.patch.muted.is_some();
-        let _external_lock = FileLock::mutation().await?;
         let mut ownership = if stream_mute {
-            let current = native.snapshot();
-            native::validate_identity(&current, &params.identity)?;
-            Some(super::master_mute::StreamMutes::load(&current)?)
+            Some(super::master_mute::StreamMutes::load_async(graph.clone()).await?)
         } else {
             None
         };
         native.patch(params.identity.clone(), params.patch).await?;
         if let Some(ownership) = &mut ownership {
-            ownership.forget(&params.identity).map_err(|_| {
-                Failure::unknown("The stream changed but mute ownership could not be saved")
-            })?;
+            ownership
+                .forget_async(&params.identity)
+                .await
+                .map_err(|_| {
+                    Failure::unknown("The stream changed but mute ownership could not be saved")
+                })?;
         }
         Ok(json!({"outcome": "applied"}))
     }

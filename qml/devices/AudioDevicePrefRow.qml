@@ -95,6 +95,7 @@ CursorSurface {
         implicitHeight: titleText.implicitHeight + Style.space(3)
           + deviceCodeText.implicitHeight
         text: root.aliasValue
+        maximumLength: 80
         placeholderText: "Custom name"
         color: root.foreground
         placeholderTextColor: Qt.darker(root.foreground, 1.8)

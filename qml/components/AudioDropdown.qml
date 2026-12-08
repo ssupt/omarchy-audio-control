@@ -14,6 +14,9 @@ Item {
   property var values: []
   property string triggerLabel: "Choose an option"
   property string emptyText: "No options available"
+  property string searchPlaceholder: "Search"
+  property string noMatchesText: "No matches"
+  property bool triggerFocusable: false
 
   property color foreground: Commons.Color.popups.text
   property color background: Commons.Color.popups.background
@@ -59,9 +62,7 @@ Item {
   }
   function currentLabel() {
     if (multiple) {
-      if (values.length > 1) return Commons.I18n
-        ? Commons.I18n.tn("multiSelect.selectedCount", values.length).arg(Commons.I18n.formatNumber(values.length))
-        : qsTr("%n selected", "", values.length)
+      if (values.length > 1) return values.length + " selected"
       if (values.length === 0) return ""
     }
     var key = multiple ? values[0] : value
@@ -69,6 +70,7 @@ Item {
     return option === undefined ? key : optionLabel(option)
   }
   function commit(option) {
+    if (option === null || option === undefined) return
     var key = optionValue(option)
     if (!multiple) {
       menu.dismiss()
@@ -115,7 +117,7 @@ Item {
         ? Border.controlSpec(focused ? "focus" : (hot ? "hover-cursor" : "normal"),
             root.foreground, root.accent)
         : Border.none()
-      activeFocusOnTab: true
+      activeFocusOnTab: root.triggerFocusable
       Accessible.role: Accessible.ComboBox
       Accessible.name: root.label || root.currentLabel() || root.triggerLabel
       Accessible.onPressAction: root.toggle()
@@ -214,7 +216,8 @@ Item {
           return Math.min(preferredHeight, windowHeight, Math.max(minimum, verticalSpace))
         }
         x: {
-          var wanted = left ? -width - gap : (right ? trigger.width + gap : horizontalAnchor + root.popupOffsetX)
+          var offsetX = root.LayoutMirroring.enabled ? -root.popupOffsetX : root.popupOffsetX
+          var wanted = left ? -width - gap : (right ? trigger.width + gap : horizontalAnchor + offsetX)
           if (!windowContent) return wanted
           return Math.max(edge - anchor.x, Math.min(wanted, windowContent.width - edge - width - anchor.x))
         }
@@ -236,7 +239,9 @@ Item {
         }
 
         function place() {
-          if (windowContent) anchor = trigger.mapToItem(windowContent, 0, 0)
+          if (!windowContent) return
+          var next = trigger.mapToItem(windowContent, 0, 0)
+          if (next.x !== anchor.x || next.y !== anchor.y) anchor = next
         }
         function dismiss() {
           close()
@@ -244,6 +249,7 @@ Item {
           if (target.visible && target.enabled) target.forceActiveFocus()
         }
         function move(step) {
+          if (list.count <= 0) { list.currentIndex = -1; return }
           list.currentIndex = Math.max(0, Math.min(list.count - 1, list.currentIndex + step))
         }
 
@@ -267,7 +273,7 @@ Item {
         }
 
         // The trigger can move while a scroll view is still decelerating.
-        Timer { interval: 16; repeat: true; running: menu.visible; onTriggered: menu.place() }
+        Timer { interval: 50; repeat: true; running: menu.visible; onTriggered: menu.place() }
 
         contentItem: Item {
           QQC.TextField {
@@ -276,7 +282,7 @@ Item {
             visible: root.searchable
             width: parent.width
             height: root.searchable ? menu.searchHeight - Style.space(4) : 0
-            placeholderText: Commons.I18n ? Commons.I18n.t("common.search") : qsTr("Search")
+            placeholderText: root.searchPlaceholder
             Accessible.name: placeholderText
             color: root.foreground
             placeholderTextColor: Qt.darker(root.foreground, 1.45)
@@ -301,7 +307,7 @@ Item {
                 list.forceActiveFocus()
               }
             }
-            onAccepted: if (list.currentIndex >= 0) root.commit(list.model[list.currentIndex])
+            onAccepted: if (list.currentIndex >= 0 && list.currentIndex < list.count) root.commit(list.model[list.currentIndex])
           }
 
           Button {
@@ -323,8 +329,7 @@ Item {
             textFormat: Text.PlainText
             visible: list.count === 0
             anchors.centerIn: list
-            text: search.text === "" ? root.emptyText
-              : Commons.I18n ? Commons.I18n.t("common.noMatches") : qsTr("No matches")
+            text: search.text === "" ? root.emptyText : root.noMatchesText
             color: Qt.darker(root.foreground, 1.35)
             font.family: root.fontFamily
             font.pixelSize: Style.font.body
@@ -339,8 +344,12 @@ Item {
             boundsBehavior: Flickable.StopAtBounds
             keyNavigationEnabled: false
             readonly property bool overflows: count * root.popupRowHeight > height
-            readonly property real optionWidth: width - (overflows ? scrollbar.width + Style.space(3) : 0)
-            readonly property int hoveredIndex: listHover.hovered && listHover.point.position.x < optionWidth
+            readonly property real scrollGutter: overflows ? scrollbar.width + Style.space(3) : 0
+            readonly property real optionWidth: width - scrollGutter
+            readonly property real optionX: root.LayoutMirroring.enabled ? scrollGutter : 0
+            readonly property int hoveredIndex: listHover.hovered
+              && listHover.point.position.x >= optionX
+              && listHover.point.position.x < optionX + optionWidth
               ? indexAt(listHover.point.position.x + contentX, listHover.point.position.y + contentY) : -1
             property bool keyboardNavigating: false
             model: {
@@ -384,12 +393,12 @@ Item {
                 if (currentIndex <= 0 && root.searchable) search.forceActiveFocus()
                 else menu.move(-1)
               } else if (key === Qt.Key_Down || event.text === "j") menu.move(1)
-              else if (key === Qt.Key_Home) currentIndex = 0
-              else if (key === Qt.Key_End) currentIndex = count - 1
+              else if (key === Qt.Key_Home) { if (count > 0) currentIndex = 0 }
+              else if (key === Qt.Key_End) { if (count > 0) currentIndex = count - 1 }
               else if (key === Qt.Key_PageUp) menu.move(-Math.max(1, Math.floor(height / root.popupRowHeight)))
               else if (key === Qt.Key_PageDown) menu.move(Math.max(1, Math.floor(height / root.popupRowHeight)))
               else if (key === Qt.Key_Return || key === Qt.Key_Enter || key === Qt.Key_Space) {
-                if (currentIndex >= 0) root.commit(model[currentIndex])
+                if (currentIndex >= 0 && currentIndex < count) root.commit(model[currentIndex])
               } else if (root.searchable && event.text === "/") search.forceActiveFocus()
               else return
               keyboardNavigating = true
@@ -404,6 +413,7 @@ Item {
               readonly property bool action: !!modelData && modelData.action === true
               readonly property bool hot: list.keyboardNavigating
                 ? list.activeFocus && ListView.isCurrentItem : list.hoveredIndex === index
+              x: list.optionX
               width: list.optionWidth
               height: root.popupRowHeight
               radius: Style.cornerRadius

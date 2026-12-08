@@ -11,6 +11,7 @@ impl Service {
         let weak = Arc::downgrade(self);
         let mut users = self.users.subscribe();
         let mut state = self.subscribe();
+        let mut shutdown = self.shutdown.subscribe();
         tokio::spawn(async move {
             let mut signature = String::new();
             let mut groups = String::new();
@@ -18,15 +19,22 @@ impl Service {
             let mut retry = None;
             let mut paused = false;
             'reconcile: loop {
+                if *shutdown.borrow() {
+                    return;
+                }
                 tokio::select! {
-                    result = users.changed() => if result.is_err() {return},
-                    result = state.changed() => if result.is_err() {return},
+                    _ = shutdown.changed() => return,
+                    result = users.changed() => if result.is_err() { return },
+                    result = state.changed() => if result.is_err() { return },
                     _ = async {
                         if let Some(deadline) = retry { tokio::time::sleep_until(deadline).await; }
                         else { std::future::pending::<()>().await; }
                     } => (),
                 }
                 retry = None;
+                if *shutdown.borrow() {
+                    return;
+                }
                 if *users.borrow_and_update() == 0 {
                     signature.clear();
                     groups.clear();
@@ -37,22 +45,46 @@ impl Service {
                 let Some(service) = weak.upgrade() else {
                     return;
                 };
+                if service.draining.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
                 let Some(native) = &service.native else {
                     return;
                 };
-                // A profile can replace a Bluetooth sink several times. Wait
-                // until the output inventory stops changing before asking
-                // Pulse to enumerate it for output-group reconciliation.
-                let Some(mut output_signature) = readable_rules(&state.borrow_and_update())
-                    .map(|rules| crate::automation::group_signature(&native.snapshot(), rules))
-                else {
+                let pre_snapshot = state.borrow_and_update().clone();
+                let pre_graph = native.snapshot();
+                let Some(pre_rules) = readable_rules(&pre_snapshot) else {
                     paused = true;
                     continue;
                 };
-                let mut quiet_until =
-                    tokio::time::Instant::now() + std::time::Duration::from_millis(600);
+                if !pre_graph.ready {
+                    continue;
+                }
+                let mut output_signature =
+                    crate::automation::group_signature(&pre_graph, pre_rules);
+                let pre_sig = crate::automation::signature(&pre_graph, pre_rules);
+                if !paused && pre_sig == signature && output_signature == groups {
+                    continue;
+                }
+                // A profile can replace a Bluetooth sink several times. Wait
+                // until the output inventory stops changing (bounded by 3s)
+                // before asking Pulse to enumerate it for output-group reconciliation.
+                let now = tokio::time::Instant::now();
+                let max_wait = now + std::time::Duration::from_secs(3);
+                let mut quiet_until = now + std::time::Duration::from_millis(600);
                 loop {
                     tokio::select! {
+                        _ = shutdown.changed() => return,
+                        result = users.changed() => {
+                            if result.is_err() { return; }
+                            if *users.borrow_and_update() == 0 {
+                                signature.clear();
+                                groups.clear();
+                                attempted.clear();
+                                paused = false;
+                                continue 'reconcile;
+                            }
+                        }
                         _ = tokio::time::sleep_until(quiet_until) => break,
                         changed = state.changed() => {
                             if changed.is_err() { return; }
@@ -64,11 +96,16 @@ impl Service {
                             };
                             if next != output_signature {
                                 output_signature = next;
-                                quiet_until = tokio::time::Instant::now()
-                                    + std::time::Duration::from_millis(600);
+                                quiet_until = (tokio::time::Instant::now()
+                                    + std::time::Duration::from_millis(600))
+                                .min(max_wait);
                             }
                         }
                     }
+                }
+                if *shutdown.borrow() || service.draining.load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return;
                 }
                 let snapshot = state.borrow_and_update().clone();
                 let graph = native.snapshot();
@@ -90,7 +127,10 @@ impl Service {
                     continue;
                 }
                 let _transaction = service.mutation.lock().await;
-                if *users.borrow() == 0 {
+                if *users.borrow() == 0
+                    || *shutdown.borrow()
+                    || service.draining.load(std::sync::atomic::Ordering::SeqCst)
+                {
                     continue;
                 }
                 // Resolve again after the queue barrier: a scene can replace nodes.
@@ -142,7 +182,10 @@ impl Service {
                         continue;
                     }
                 };
-                if *users.borrow() == 0 {
+                if *users.borrow() == 0
+                    || *shutdown.borrow()
+                    || service.draining.load(std::sync::atomic::Ordering::SeqCst)
+                {
                     continue;
                 }
                 // A different release/companion could have changed saved rules
@@ -185,10 +228,16 @@ impl Service {
                 }
                 let started = std::time::Instant::now();
                 let mut pending_tracker = PendingClearTracker::default();
+                let mut cleared_keys = Vec::new();
                 let mut route_iter = routes.into_iter();
                 while let Some(route) = route_iter.next() {
                     paused = readable_rules(&service.state.borrow()).is_none();
-                    if paused || *users.borrow() == 0 || started.elapsed().as_secs() > 60 {
+                    if paused
+                        || *users.borrow() == 0
+                        || *shutdown.borrow()
+                        || service.draining.load(std::sync::atomic::Ordering::SeqCst)
+                        || started.elapsed().as_secs() > 60
+                    {
                         pending_tracker.record_incomplete(route.clear_pending);
                         for remaining in route_iter {
                             pending_tracker.record_incomplete(remaining.clear_pending);
@@ -201,6 +250,9 @@ impl Service {
                     }
                     match crate::routing::set(native, &route.set).await {
                         Ok(()) => {
+                            if route.clear_pending.is_some() {
+                                cleared_keys.push(route.key);
+                            }
                             pending_tracker.record_success(route.clear_pending);
                         }
                         Err(error)
@@ -231,7 +283,7 @@ impl Service {
                 let cleared_pending = pending_tracker.finish();
                 if !cleared_pending.is_empty() {
                     if let Some(storage) = service.storage.clone() {
-                        let _ = tokio::task::spawn_blocking(move || {
+                        let saved = tokio::task::spawn_blocking(move || {
                             storage.update(crate::storage::Kind::Rules, |store| {
                                 for (app, direction) in &cleared_pending {
                                     crate::storage::set_pending_default(
@@ -242,6 +294,15 @@ impl Service {
                             })
                         })
                         .await;
+                        if !matches!(saved, Ok(Ok(_))) {
+                            for key in cleared_keys {
+                                attempted.insert(key);
+                            }
+                            service.update_state(|s| {
+                                s["automationError"] =
+                                    json!("Automatic routing could not save cleared default rules")
+                            });
+                        }
                         let _ = service.reload_stores().await;
                     }
                 }

@@ -86,4 +86,12 @@ update(microphoneLabels([...monitors, microphone]))
 assert.equal(notifications.length, 6, 'Starting microphone capture alongside a meter must notify')
 assert.equal(notifications[5].at(-1), 'Microphone app is now using the microphone.')
 
+update([])
+const manyApps = Array.from({ length: 12 }, (_, i) => `CaptureApp-${i}-${'&'.repeat(80)}`)
+update(manyApps)
+assert.equal(notifications.length, 7)
+const cappedBody = notifications[6].at(-1)
+assert(cappedBody.length <= 1024, `Notification body exceeded 1024 chars: ${cappedBody.length}`)
+assert(!/&[a-z]*$/.test(cappedBody), 'Truncation must not split an XML entity')
+
 console.log('PASS: one shared capture sender, rapid changes, restart, notification preference and desktop monitors')

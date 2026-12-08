@@ -14,6 +14,15 @@ if [[ ${AUDIO_TEST_ISOLATED:-} != 1 ]]; then
   exit $?
 fi
 
+cleanup_paths=()
+cleanup_all() {
+  local path
+  for path in "${cleanup_paths[@]}"; do
+    [[ -n $path ]] && rm -rf -- "$path"
+  done
+}
+trap cleanup_all EXIT
+
 fail() {
   echo "FAIL: $*" >&2
   exit 1
@@ -691,19 +700,27 @@ JS
 
 diagnostics_fixture="$TEST_DIR/fixtures/diagnostics"
 diagnostic_tmp=$(mktemp -d)
+cleanup_paths+=("$diagnostic_tmp")
 speaker_log="$diagnostic_tmp/speaker"
 recovery_log="$diagnostic_tmp/recovery"
-trap 'rm -rf "$diagnostic_tmp"' EXIT
 AUDIO_CONTROL_DIAGNOSTIC_SINK_FIXTURE="$diagnostics_fixture/sinks.json" \
-  AUDIO_CONTROL_SPEAKER_TEST_COMMAND=speaker-test \
   AUDIO_CONTROL_SPEAKER_TEST_LOG="$speaker_log" \
   PATH="$TEST_DIR/mocks:$PATH" "$ROOT/scripts/audio-speaker-test" bluez_output.test
 grep -q '^sink=bluez_output.test$' "$speaker_log" || fail "speaker test target"
 grep -q 'application.id=ssupt.audio-control' "$speaker_log" || fail "speaker test private identity"
 grep -q '^args=-D pulse -c 2 -t wav -l 1 -S 35$' "$speaker_log" ||
   fail "speaker test guarded channel pass"
+# Huge channel count must clamp to 8 without signed 64-bit integer overflow.
+overflow_sink_fixture="$diagnostic_tmp/overflow-sinks.json"
+jq '.[0].sample_specification = "s16le 9223372036854775808ch 48000Hz"' "$diagnostics_fixture/sinks.json" >"$overflow_sink_fixture"
+: >"$speaker_log"
+AUDIO_CONTROL_DIAGNOSTIC_SINK_FIXTURE="$overflow_sink_fixture" \
+  AUDIO_CONTROL_SPEAKER_TEST_LOG="$speaker_log" \
+  PATH="$TEST_DIR/mocks:$PATH" "$ROOT/scripts/audio-speaker-test" bluez_output.test
+grep -q '^args=-D pulse -c 8 -t wav -l 1 -S 35$' "$speaker_log" ||
+  fail "speaker test overflow channel clamp"
 if AUDIO_CONTROL_DIAGNOSTIC_SINK_FIXTURE="$diagnostics_fixture/sinks.json" \
-  AUDIO_CONTROL_SPEAKER_TEST_COMMAND=speaker-test PATH="$TEST_DIR/mocks:$PATH" \
+  PATH="$TEST_DIR/mocks:$PATH" \
   "$ROOT/scripts/audio-speaker-test" missing-output >/dev/null 2>&1; then
   fail "speaker test accepted an absent output"
 fi
@@ -712,32 +729,36 @@ duplicate_sink_fixture="$diagnostic_tmp/duplicate-sinks.json"
 jq '. + [.[0]]' "$diagnostics_fixture/sinks.json" >"$duplicate_sink_fixture"
 : >"$speaker_log"
 if AUDIO_CONTROL_DIAGNOSTIC_SINK_FIXTURE="$duplicate_sink_fixture" \
-  AUDIO_CONTROL_SPEAKER_TEST_COMMAND=speaker-test \
   AUDIO_CONTROL_SPEAKER_TEST_LOG="$speaker_log" PATH="$TEST_DIR/mocks:$PATH" \
   "$ROOT/scripts/audio-speaker-test" bluez_output.test >/dev/null 2>&1; then
   fail "speaker test accepted an ambiguous output"
 fi
 [[ ! -s $speaker_log ]] || fail "ambiguous speaker output started playback"
 
-AUDIO_CONTROL_RECOVERY_COMMAND=omarchy-restart-audio \
-  AUDIO_CONTROL_RECOVERY_LAUNCHER=omarchy-launch-floating-terminal-with-presentation \
-  AUDIO_CONTROL_RECOVERY_LOG="$recovery_log" PATH="$TEST_DIR/mocks:$PATH" \
+AUDIO_CONTROL_RECOVERY_LOG="$recovery_log" PATH="$TEST_DIR/mocks:$PATH" \
   "$ROOT/scripts/audio-recovery"
 grep -Eq '^launch=.*audio-recovery --run$' "$recovery_log" ||
   fail "guarded Omarchy recovery launch"
 grep -q '^recovery=run$' "$recovery_log" || fail "Omarchy recovery execution"
-if AUDIO_CONTROL_RECOVERY_COMMAND=omarchy-restart-audio \
-  AUDIO_CONTROL_RECOVERY_LAUNCHER=omarchy-launch-floating-terminal-with-presentation \
-  AUDIO_CONTROL_RECOVERY_LOG="$recovery_log" AUDIO_CONTROL_RECOVERY_LAUNCH_FAIL=1 \
+if AUDIO_CONTROL_RECOVERY_LOG="$recovery_log" AUDIO_CONTROL_RECOVERY_LAUNCH_FAIL=1 \
   PATH="$TEST_DIR/mocks:$PATH" "$ROOT/scripts/audio-recovery" >/dev/null 2>&1; then
   fail "recovery launcher failure reported success"
 fi
-if AUDIO_CONTROL_RECOVERY_COMMAND=omarchy-restart-audio \
-  AUDIO_CONTROL_RECOVERY_LOG="$recovery_log" AUDIO_CONTROL_RECOVERY_EXIT=7 \
+if AUDIO_CONTROL_RECOVERY_LOG="$recovery_log" AUDIO_CONTROL_RECOVERY_EXIT=7 \
   PATH="$TEST_DIR/mocks:$PATH" "$ROOT/scripts/audio-recovery" --run >/dev/null 2>&1; then
   fail "recovery command failure reported success"
 else
   [[ $? == 7 ]] || fail "recovery command exit status was not preserved"
+fi
+# Subshell lock acquisition and trailing-slash symlink runtime dir rejection.
+subshell_lock_file="$diagnostic_tmp/subshell.lock"
+( source "$ROOT/scripts/.audio-common"; audio_open_lock_path "$subshell_lock_file" 9 busy 1 ) ||
+  fail "subshell audio_open_lock_path failed"
+symlink_rt_target="$diagnostic_tmp/rt-target"
+mkdir -m 700 -- "$symlink_rt_target"
+ln -s -- "$symlink_rt_target" "$diagnostic_tmp/rt-link"
+if ( source "$ROOT/scripts/.audio-common"; AUDIO_CONTROL_PRIVATE_RUNTIME_DIR="$diagnostic_tmp/rt-link/" audio_prepare_private_runtime ) >/dev/null 2>&1; then
+  fail "trailing-slash symlink runtime directory was accepted"
 fi
 echo "PASS: speaker channel test and guarded recovery"
 rm -rf -- "$diagnostic_tmp"
@@ -748,7 +769,7 @@ invalid_preferences=$(mktemp)
 invalid_preferences_lock="${invalid_preferences}.lock"
 printf '{invalid json\n' >"$invalid_preferences"
 invalid_preferences_before=$(<"$invalid_preferences")
-trap 'rm -f "$shared_preferences" "$shared_preferences_lock" "$invalid_preferences" "$invalid_preferences_lock"' EXIT
+cleanup_paths+=("$shared_preferences" "$shared_preferences_lock" "$invalid_preferences" "$invalid_preferences_lock")
 if OMARCHY_AUDIO_PREFERENCES_FILE="$invalid_preferences" \
   "$ROOT/scripts/audio-preferences" set-default output speakers >/dev/null 2>&1; then
   fail "invalid shared preferences were overwritten"
@@ -757,6 +778,7 @@ fi
   fail "invalid shared preferences changed"
 
 multiple_preferences=$(mktemp)
+cleanup_paths+=("$multiple_preferences" "${multiple_preferences}.lock")
 printf '{}\n{}\n' >"$multiple_preferences"
 if OMARCHY_AUDIO_PREFERENCES_FILE="$multiple_preferences" \
   "$ROOT/scripts/audio-preferences" set-default output speakers >/dev/null 2>&1; then
@@ -766,6 +788,7 @@ fi
   fail "multiple-document audio preferences overwritten"
 
 future_preferences=$(mktemp)
+cleanup_paths+=("$future_preferences" "${future_preferences}.lock")
 printf '%s\n' '{"version":2,"defaults":{"output":"future-speakers"},"future":{"keep":true}}' \
   >"$future_preferences"
 future_preferences_before=$(<"$future_preferences")
@@ -802,6 +825,20 @@ jq -e '
   and .bluetoothProfiles["ffeeddccbbaa"] == "a2dp-ldac"
   and (.bluetoothProfiles | has("aabbccdd0000") | not)
 ' "$shared_preferences" >/dev/null || fail "bluetooth profile preference eviction"
+# Preserve companion plugin fields and reject malformed MACs and relative paths.
+printf '%s\n' '{"version":1,"bluetoothAudioPolicies":{"001122334455":{"mode":"a2dp"}}}' >"$shared_preferences"
+OMARCHY_AUDIO_PREFERENCES_FILE="$shared_preferences" \
+  "$ROOT/scripts/audio-preferences" set-profile 00:11:22:33:44:55 a2dp-sink
+jq -e '.bluetoothAudioPolicies["001122334455"].mode == "a2dp" and .bluetoothProfiles["001122334455"] == "a2dp-sink"' \
+  "$shared_preferences" >/dev/null || fail "companion bluetoothAudioPolicies was not preserved"
+if OMARCHY_AUDIO_PREFERENCES_FILE="$shared_preferences" \
+  "$ROOT/scripts/audio-preferences" set-profile "junk-00:11:22:33:44:55-junk" a2dp-sink >/dev/null 2>&1; then
+  fail "malformed Bluetooth MAC was accepted"
+fi
+if OMARCHY_AUDIO_PREFERENCES_FILE="--relative.json" \
+  "$ROOT/scripts/audio-preferences" show >/dev/null 2>&1; then
+  fail "relative dash-prefixed preferences path was accepted"
+fi
 echo "PASS: shared audio preferences"
 rm -f -- "$shared_preferences" "$shared_preferences_lock" \
   "$invalid_preferences" "$invalid_preferences_lock" \
@@ -809,7 +846,7 @@ rm -f -- "$shared_preferences" "$shared_preferences_lock" \
   "$future_preferences" "${future_preferences}.lock"
 
 rules_dir=$(mktemp -d)
-trap 'rm -rf "$rules_dir"' EXIT
+cleanup_paths+=("$rules_dir")
 
 rules_file="$rules_dir/audio-rules.json"
 export OMARCHY_AUDIO_RULES_FILE="$rules_file"
@@ -898,6 +935,10 @@ printf '%s\n' '{"version":1.0,"appRules":[]}' >"$rules_file"
 if "$ROOT/scripts/audio-app-rules" show >/dev/null 2>&1; then
   fail "audio-app-rules accepted float version 1.0"
 fi
+if OMARCHY_AUDIO_RULES_FILE="--relative.json" \
+  "$ROOT/scripts/audio-app-rules" show >/dev/null 2>&1; then
+  fail "relative dash-prefixed rules path was accepted"
+fi
 unset OMARCHY_AUDIO_RULES_FILE
 echo "PASS: application rules and device preference store"
 rm -rf -- "$rules_dir"
@@ -905,8 +946,8 @@ rm -rf -- "$rules_dir"
 
 
 menu_tmp=$(mktemp -d)
+cleanup_paths+=("$menu_tmp")
 menu_file="$menu_tmp/omarchy-menu.jsonc"
-trap 'rm -rf "$menu_tmp"' EXIT
 cat >"$menu_file" <<'EOF'
 {
   // Existing customization

@@ -8,8 +8,8 @@ Item {
   property bool active: false
   readonly property bool available: !!service && service.ready
     && (service.capabilities || []).indexOf("pcm.probe") !== -1
-  readonly property bool servicePcmBusy: !!service && !!service.state
-    && service.state.operation === "pcm.set"
+  readonly property bool servicePcmBusy: !!service && !!service.snapshot
+    && service.snapshot.operation === "pcm.set"
   readonly property var liveDevices: available ? service.pcmDevices || [] : []
   readonly property var devices: {
     var result = liveDevices.slice()
@@ -30,8 +30,10 @@ Item {
   property var probed: ({})
   property bool loading: false
   property bool busy: false
+  property bool destroying: false
   property string status: ""
   property bool statusIsError: false
+  Component.onDestruction: destroying = true
 
   onActiveChanged: if (active) read()
   onServicePcmBusyChanged: if (!servicePcmBusy) read()
@@ -64,7 +66,7 @@ Item {
   function modeLabel(mode) {
     var formats = {S16LE: "16-bit", S24LE: "24-bit packed",
       S24_32LE: "24-bit in 32 bits", S32LE: "32-bit"}
-    return (mode.rate / 1000) + " kHz · " + formats[mode.format]
+    return (mode.rate / 1000) + " kHz · " + Model.mapValue(formats, mode.format, String(mode.format || ""))
   }
   function modeFor(device) {
     return Model.mapValue(saved, device.name, null)
@@ -88,6 +90,7 @@ Item {
     if (!active || !available || loading || servicePcmBusy) return
     loading = true
     service.request("pcm.read", {includePending: true}, function(result, failure) {
+      if (root.destroying) return
       root.loading = false
       if (failure) {
         root.status = failure.message
@@ -105,6 +108,7 @@ Item {
     if (key === "probe" && device.identity) {
       busy = true
       service.request("pcm.probe", {identity: device.identity}, function(modes, failure) {
+        if (root.destroying) return
         root.busy = false
         root.statusIsError = !!failure
         if (failure) root.status = failure.message
@@ -130,6 +134,7 @@ Item {
     status = "Restarting WirePlumber to apply the PCM setting"
     service.request("pcm.set", {name: device.name, identity: device.identity, mode: mode},
       function(result, failure) {
+        if (root.destroying) return
         root.busy = false
         root.statusIsError = !!failure || result.outcome !== "applied"
         root.status = failure ? failure.message : result.message

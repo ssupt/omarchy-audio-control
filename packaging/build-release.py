@@ -10,16 +10,34 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+ROOT_FILES = (
+    'README.md',
+    'LICENSE',
+    '.gitignore',
+    '.gitattributes',
+    'preview.png',
+    'screenshot-advanced.png',
+    'screenshot-mixer.png',
+)
+
+
+def _reject_symlink(path):
+    if path.is_symlink():
+        raise ValueError(f'Source tree contains a symlink: {path}')
 
 
 def source_id(root):
     names = ['backend/Cargo.toml', 'backend/Cargo.lock', 'backend/build.rs',
              'packaging/manifest.template.json', 'packaging/build-release.py',
              'packaging/launch-backend.py']
+    for name in names:
+        _reject_symlink(root / name)
     for directory in ('qml', 'backend/src', 'scripts'):
-        paths = ((root / directory).rglob('*') if directory != 'scripts'
-                 else (root / directory).iterdir())
+        base = root / directory
+        _reject_symlink(base)
+        paths = base.rglob('*') if directory != 'scripts' else base.iterdir()
         for path in paths:
+            _reject_symlink(path)
             if not path.is_file():
                 continue
             if (directory in ('qml', 'backend/src')
@@ -69,10 +87,35 @@ def write_runtime(root, build_id):
     (root/'manifest.json').write_text(json.dumps(release_manifest(root, build_id), indent=2)+'\n')
 
 
+def _check_no_symlinks(root):
+    skip_top = {'.git', 'artifacts', 'omarchy', 'legacy-plugin'}
+    for entry in root.iterdir():
+        if entry.is_symlink():
+            raise ValueError(f'Release contains a symlink: {entry}')
+        if entry.name in skip_top or not entry.is_dir():
+            continue
+        for current, dirs, files in os.walk(entry, followlinks=False):
+            current_path = Path(current)
+            if current_path == root / 'backend':
+                dirs[:] = [name for name in dirs if name != 'target']
+            for name in (*dirs, *files):
+                path = current_path / name
+                if path.is_symlink():
+                    raise ValueError(f'Release contains a symlink: {path}')
+
+
 def verify(root):
+    _check_no_symlinks(root)
     binary = root / 'bin/omarchy-audio-service'
+    if binary.is_symlink() or not binary.is_file():
+        raise ValueError('Backend executable is missing or not a regular file')
+    if not os.access(binary, os.X_OK):
+        raise ValueError('Backend is not executable')
+    raw_binary = binary.read_bytes()
+    if len(raw_binary) < 20 or raw_binary[:6] != b'\x7fELF\x02\x01':
+        raise ValueError('Backend is not a 64-bit little-endian Linux ELF executable')
     metadata = json.loads((root / 'backend-release.json').read_text())
-    if hashlib.sha256(binary.read_bytes()).hexdigest() != metadata['sha256']:
+    if hashlib.sha256(raw_binary).hexdigest() != metadata['sha256']:
         raise ValueError('Backend checksum does not match the release metadata')
     info = inspect(binary)
     if info['buildId'] != source_id(root) or metadata['buildId'] != info['buildId']:
@@ -81,11 +124,6 @@ def verify(root):
         raise ValueError('This release requires a native x86_64 or aarch64 Linux backend')
     if any(metadata.get(key) != info.get(key) for key in ('version', 'protocolVersion')):
         raise ValueError('Backend version metadata does not match the executable')
-    if not os.access(binary, os.X_OK):
-        raise ValueError('Backend is not executable')
-    for path in root.rglob('*'):
-        if path.is_symlink():
-            raise ValueError(f'Release contains a symlink: {path}')
     build_id = info['buildId']
     if json.loads((root/'manifest.json').read_text()) != release_manifest(root, build_id):
         raise ValueError('Manifest does not point to the matching generated QML release')
@@ -121,13 +159,14 @@ def build(output, binary=None):
     with tempfile.TemporaryDirectory(prefix='.audio-release-', dir=output.parent) as temporary:
         stage = Path(temporary) / 'plugin'
         stage.mkdir()
-        for path in ROOT.iterdir():
-            if path.is_file() and (path.suffix in ('.md', '.json', '.png', '.jpg', '.webp')
-                                   or path.name in ('LICENSE', '.gitignore')):
-                if path.name != 'backend-release.json':
-                    shutil.copy2(path, stage / path.name)
-        for name in ('qml', 'backend', 'scripts', 'packaging', 'test', '.github'):
-            shutil.copytree(ROOT/name, stage/name,
+        for name in ROOT_FILES:
+            path = ROOT / name
+            if path.exists() or path.is_symlink():
+                _reject_symlink(path)
+                if path.is_file():
+                    shutil.copy2(path, stage / name)
+        for name in ('qml', 'backend', 'scripts', 'packaging', 'test'):
+            shutil.copytree(ROOT/name, stage/name, symlinks=True,
                             ignore=shutil.ignore_patterns('target', '__pycache__', '*.pyc'))
         (stage/'bin').mkdir()
         shutil.copy2(binary, stage/'bin/omarchy-audio-service')

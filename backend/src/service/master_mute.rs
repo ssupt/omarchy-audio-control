@@ -22,6 +22,12 @@ pub(super) struct StreamMutes {
 }
 
 impl StreamMutes {
+    pub(super) async fn load_async(graph: Arc<Graph>) -> Result<Self> {
+        tokio::task::spawn_blocking(move || Self::load(&graph))
+            .await
+            .map_err(|_| Failure::new("internal_error", "Stream mute reader stopped"))?
+    }
+
     pub(super) fn load(graph: &Graph) -> Result<Self> {
         let cookie = graph.server_cookie.ok_or_else(|| {
             Failure::new("stale_graph", "PipeWire server identity is unavailable")
@@ -59,29 +65,51 @@ impl StreamMutes {
         Ok(())
     }
 
+    async fn save_async(&self) -> Result<()> {
+        let path = self.path.clone();
+        let payload = json!({"version": 1, "cookie": self.cookie, "streams": self.streams});
+        tokio::task::spawn_blocking(move || files::write_json(&path, &payload, OWNERSHIP_LIMIT))
+            .await
+            .map_err(|_| Failure::unknown("Stream mute ownership writer stopped"))?
+    }
+
+    async fn prune_async(&mut self, graph: &Graph) -> Result<()> {
+        let count = self.streams.len();
+        self.streams.retain(|id, serial| {
+            graph
+                .nodes
+                .get(id)
+                .is_some_and(|node| node.serial == *serial)
+        });
+        if self.streams.len() != count {
+            self.save_async().await?;
+        }
+        Ok(())
+    }
+
+    async fn record_async(&mut self, identity: &Identity) -> Result<bool> {
+        if self.streams.get(&identity.id) == Some(&identity.serial) {
+            return Ok(false);
+        }
+        self.streams.insert(identity.id, identity.serial.clone());
+        self.save_async().await?;
+        Ok(true)
+    }
+
+    pub(super) async fn forget_async(&mut self, identity: &Identity) -> Result<()> {
+        if self.streams.get(&identity.id) == Some(&identity.serial) {
+            self.streams.remove(&identity.id);
+            self.save_async().await?;
+        }
+        Ok(())
+    }
+
     fn save(&self) -> Result<()> {
         files::write_json(
             &self.path,
             &json!({"version": 1, "cookie": self.cookie, "streams": self.streams}),
             OWNERSHIP_LIMIT,
         )
-    }
-
-    fn record(&mut self, identity: &Identity) -> Result<bool> {
-        if self.streams.get(&identity.id) == Some(&identity.serial) {
-            return Ok(false);
-        }
-        self.streams.insert(identity.id, identity.serial.clone());
-        self.save()?;
-        Ok(true)
-    }
-
-    pub(super) fn forget(&mut self, identity: &Identity) -> Result<()> {
-        if self.streams.get(&identity.id) == Some(&identity.serial) {
-            self.streams.remove(&identity.id);
-            self.save()?;
-        }
-        Ok(())
     }
 
     fn owned_nodes<'a>(&'a self, graph: &'a Graph) -> impl Iterator<Item = &'a Node> + 'a {
@@ -154,9 +182,15 @@ impl MasterMute {
         if !self.muted {
             if ownership
                 .owned_nodes(graph)
-                .any(|node| self.includes_stream(node))
+                .any(|node| self.includes_stream(node) && node.audio.muted.is_some())
             {
                 return Err(Failure::unknown("A stream could not be confirmed unmuted"));
+            }
+            let targets = outputs::master_targets(graph);
+            if targets.nodes(self.include_outputs()).any(|node| {
+                routing::stream_direction(node).is_none() && node.audio.muted == Some(true)
+            }) {
+                return Err(Failure::unknown("Audio could not be confirmed unmuted"));
             }
             return Ok(());
         }
@@ -177,9 +211,10 @@ impl MasterMute {
     }
 
     async fn apply(&self, native: &Handle, mut graph: Arc<Graph>) -> Result<()> {
-        let mut ownership = StreamMutes::load(&graph)?;
+        let mut ownership = StreamMutes::load_async(graph.clone()).await?;
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut attempted = BTreeSet::new();
+        let mut mutated_any = false;
         let mut failed: Option<Failure> = None;
         // A second pass covers destinations that appeared during mute.
         for _ in 0..if self.muted { 2 } else { 1 } {
@@ -205,7 +240,7 @@ impl MasterMute {
                 }
                 let new_owner = if is_stream && self.muted {
                     // Save before dispatch so an interrupted backend can still restore the stream.
-                    ownership.record(&identity)?
+                    ownership.record_async(&identity).await?
                 } else {
                     false
                 };
@@ -225,11 +260,19 @@ impl MasterMute {
                     && native::validate_identity(&native.snapshot(), &identity)
                         .is_err_and(|error| error.code == "stale_node");
                 let release = match &result {
-                    Ok(()) => !self.muted,
-                    Err(error) => gone || (new_owner && error.outcome == "rejected"),
+                    Ok(()) => {
+                        mutated_any = true;
+                        !self.muted
+                    }
+                    Err(error) => {
+                        if error.outcome == "unknown" {
+                            mutated_any = true;
+                        }
+                        gone || (new_owner && error.outcome == "rejected")
+                    }
                 };
                 if is_stream && release {
-                    ownership.forget(&identity).map_err(|_| {
+                    ownership.forget_async(&identity).await.map_err(|_| {
                         Failure::unknown("Stream mute ownership could not be saved")
                     })?;
                 }
@@ -243,10 +286,14 @@ impl MasterMute {
         }
         if self.current(&graph) {
             ownership
-                .prune(&graph)
+                .prune_async(&graph)
+                .await
                 .map_err(|_| Failure::unknown("Stream mute ownership could not be saved"))?;
         }
         match failed {
+            Some(error) if mutated_any && error.outcome != "unknown" => {
+                Err(Failure::unknown(error.message))
+            }
             Some(error) => Err(error),
             None => self.confirm(&graph, &ownership),
         }

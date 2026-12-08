@@ -19,7 +19,7 @@ const RULES_KEY: &str = "monitor.alsa.rules";
 const FILE_LIMIT: usize = 32768;
 type Rules = BTreeMap<String, Mode>;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Configuration {
     overrides: Rules,
     pending_resets: BTreeSet<String>,
@@ -47,11 +47,10 @@ fn render(config: &Configuration) -> Value {
 }
 
 fn read(path: &Path) -> Result<Configuration> {
-    let Some(value) = files::read_json(path, FILE_LIMIT)? else {
-        if path.exists() {
-            return Err(invalid_rules());
-        }
-        return Ok(Configuration::default());
+    let value = match files::read_json_file(path, FILE_LIMIT)? {
+        files::JsonFile::Missing => return Ok(Configuration::default()),
+        files::JsonFile::Empty => return Err(invalid_rules()),
+        files::JsonFile::Value(value) => value,
     };
     let mut config = Configuration::default();
     let entries = value[RULES_KEY].as_array().ok_or_else(invalid_rules)?;
@@ -97,16 +96,33 @@ fn invalid_rules() -> Failure {
     )
 }
 
-fn save(path: &Path, name: String, mode: Option<Mode>) -> Result<bool> {
-    if mode.is_none() && !path.parent().unwrap().exists() {
-        return Ok(false);
+fn pcm_lock() -> Result<FileLock> {
+    FileLock::acquire(&files::runtime_directory()?.join("omarchy-audio-pcm.lock"))
+}
+
+fn save_with_previous(
+    path: &Path,
+    name: String,
+    mode: Option<Mode>,
+) -> Result<Option<Configuration>> {
+    let parent = path.parent().ok_or_else(|| {
+        Failure::new(
+            "configuration_error",
+            "WirePlumber configuration path has no parent directory",
+        )
+    })?;
+    if mode.is_none() && !parent.exists() {
+        return Ok(None);
     }
-    let parent = path.parent().unwrap();
     std::fs::create_dir_all(parent)?;
     let path = files::resolve_parent(path)?;
-    let _lock = FileLock::acquire(&files::suffixed(&path, ".lock"))?;
+    let _lock = pcm_lock()?;
     let mut config = read(&path)?;
+    let previous = config.clone();
     if let Some(mode) = mode {
+        if config.overrides.get(&name) == Some(&mode) && !config.pending_resets.contains(&name) {
+            return Ok(None);
+        }
         config.pending_resets.remove(&name);
         config.overrides.insert(name, mode);
         if config.overrides.len() > 64 {
@@ -118,16 +134,29 @@ fn save(path: &Path, name: String, mode: Option<Mode>) -> Result<bool> {
         if config.pending_resets.len() > 64 {
             return Err(Failure::new("too_large", "Too many pending PCM resets"));
         }
+    } else if config.pending_resets.contains(&name) {
+        return Ok(Some(previous));
     } else {
-        return Ok(config.pending_resets.contains(&name));
+        return Ok(None);
     }
     files::write_json(&path, &render(&config), FILE_LIMIT)?;
-    Ok(true)
+    Ok(Some(previous))
+}
+
+#[cfg(test)]
+fn save(path: &Path, name: String, mode: Option<Mode>) -> Result<bool> {
+    save_with_previous(path, name, mode).map(|previous| previous.is_some())
+}
+
+fn restore_configuration(path: &Path, previous: &Configuration) -> Result<()> {
+    let path = files::resolve_parent(path)?;
+    let _lock = pcm_lock()?;
+    files::write_json(&path, &render(previous), FILE_LIMIT)
 }
 
 fn finish_reset(path: &Path, name: &str) -> Result<()> {
     let path = files::resolve_parent(path)?;
-    let _lock = FileLock::acquire(&files::suffixed(&path, ".lock"))?;
+    let _lock = pcm_lock()?;
     let mut config = read(&path)?;
     if config.overrides.contains_key(name) {
         return Err(Failure::new(
@@ -232,16 +261,31 @@ impl Service {
         }
         self.set_busy_for(true, "pcm.set");
         let _busy = Busy(self);
-        let needs_restart = blocking({
+        let previous_config = blocking({
             let path = path.clone();
             let name = name.clone();
-            move || save(&path, name, mode)
+            move || save_with_previous(&path, name, mode)
         })
         .await?;
-        if !needs_restart {
+        let Some(previous_config) = previous_config else {
             return Ok(json!({"outcome":"applied"}));
-        }
-        if restart().await.is_err() {
+        };
+        if let Err(error) = restart().await {
+            if error.outcome == "unknown" {
+                return Err(error);
+            }
+            if mode.is_some() {
+                let rollback_path = path.clone();
+                if blocking(move || restore_configuration(&rollback_path, &previous_config))
+                    .await
+                    .is_ok()
+                {
+                    return Err(Failure::new(
+                        "not_applied",
+                        "WirePlumber could not restart; the previous PCM setting was restored",
+                    ));
+                }
+            }
             let message = if mode.is_none() {
                 "PCM reset pending. WirePlumber could not restart."
             } else {
@@ -251,12 +295,28 @@ impl Service {
         }
         if let Some(previous) = previous {
             if !confirm(native, &name, &previous, mode).await {
-                let message = if mode.is_none() {
-                    "PCM reset pending. WirePlumber restarted, but the device did not return."
-                } else {
-                    "PCM setting saved. The device did not confirm the change."
-                };
-                return Ok(json!({"outcome":"saved", "message":message}));
+                if mode.is_some() {
+                    let rollback_path = path.clone();
+                    let restored =
+                        blocking(move || restore_configuration(&rollback_path, &previous_config))
+                            .await
+                            .is_ok()
+                            && restart().await.is_ok();
+                    return Err(if restored {
+                        Failure::new(
+                            "not_applied",
+                            "The device did not confirm the PCM change; the previous setting was restored",
+                        )
+                    } else {
+                        Failure::unknown(
+                            "The device did not confirm the PCM change and rollback did not complete",
+                        )
+                    });
+                }
+                return Ok(json!({
+                    "outcome": "saved",
+                    "message": "PCM reset pending. WirePlumber restarted, but the device did not return."
+                }));
             }
         }
         if mode.is_none() {
@@ -440,5 +500,19 @@ mod tests {
         std::fs::write(&path, old).unwrap();
         assert!(save(&path, "alsa_output.speakers".into(), None).is_err());
         assert_eq!(std::fs::read_to_string(path).unwrap(), old);
+    }
+
+    #[test]
+    fn identical_pcm_mode_is_noop_and_empty_file_is_rejected() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("managed.conf");
+        let mode = Mode {
+            rate: 96000,
+            format: Format::S24Packed,
+        };
+        assert!(save(&path, "alsa_output.speakers".into(), Some(mode)).unwrap());
+        assert!(!save(&path, "alsa_output.speakers".into(), Some(mode)).unwrap());
+        std::fs::write(&path, "").unwrap();
+        assert!(read(&path).is_err());
     }
 }

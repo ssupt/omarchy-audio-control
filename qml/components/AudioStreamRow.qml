@@ -96,7 +96,7 @@ CursorSurface {
 
   PwNodePeakMonitor {
     id: streamPeakMonitor
-    node: root.node
+    node: (root.monitorEnabled && root.nodeReady) ? root.node : null
     enabled: root.monitorEnabled && root.nodeReady
   }
 
@@ -193,7 +193,9 @@ CursorSurface {
               var position = root.bar ? root.bar.position : "left"
               if (position === "top") return "󰅀"
               if (position === "bottom") return "󰅃"
-              return position === "right" ? "󰅁" : "󰅂"
+              var pointsRight = position !== "right"
+              if (routeChevron.LayoutMirroring.enabled) pointsRight = !pointsRight
+              return pointsRight ? "󰅂" : "󰅁"
             }
             color: root.routeIsExplicit
               ? Style.selectedStateColor(root.bar.foreground, Commons.Color.accent)

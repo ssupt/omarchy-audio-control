@@ -11,27 +11,59 @@ previous=${3:-}
 [[ $direction == output || $direction == input ]] || exit 2
 [[ $node_id =~ ^(0|[1-9][0-9]{0,9})$ && -n $node_name ]] || exit 2
 
-script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-release="$script_dir/../backend-release.json"
+script_path=$(readlink -f -- "${BASH_SOURCE[0]}")
+script_dir=$(dirname -- "$script_path")
+plugin_root=$(cd -- "$script_dir/.." && pwd)
+release="$plugin_root/backend-release.json"
 runtime=${XDG_RUNTIME_DIR:?}
 socket=""
+
+live_source_socket() {
+  local build_script="$plugin_root/packaging/build-release.py"
+  [[ -f $build_script ]] || return 1
+  local live_id
+  live_id=$(python3 - "$build_script" "$plugin_root" 2>/dev/null <<'PY'
+import importlib.util, pathlib, sys
+spec = importlib.util.spec_from_file_location('br', sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+print(mod.source_id(pathlib.Path(sys.argv[2])))
+PY
+  ) || return 1
+  [[ $live_id =~ ^[0-9a-f]{64}$ ]] || return 1
+  printf '%s\n' "$runtime/omarchy-audio-control/backend-${live_id:0:24}.sock"
+}
+
 if [[ -f $release ]]; then
-  build_id=$(jq -er '.buildId | select(type == "string" and test("\\A[0-9a-f]{64}\\z"))' "$release")
-  socket="$runtime/omarchy-audio-control/backend-${build_id:0:24}.sock"
-  if [[ ! -S $socket && -S $runtime/omarchy-audio-control/backend.sock ]]; then
+  build_id=$(jq -er '.buildId | select(type == "string" and test("\\A[0-9a-f]{64}\\z"))' -- "$release")
+  release_socket="$runtime/omarchy-audio-control/backend-${build_id:0:24}.sock"
+  if [[ -S $release_socket ]]; then
+    socket=$release_socket
+  elif live_sock=$(live_source_socket) && [[ -S $live_sock ]]; then
+    socket=$live_sock
+  elif [[ -S $runtime/omarchy-audio-control/backend.sock ]]; then
     socket="$runtime/omarchy-audio-control/backend.sock"
+  else
+    socket=$release_socket
   fi
 else
   if [[ -S $runtime/omarchy-audio-control/backend.sock ]]; then
     socket="$runtime/omarchy-audio-control/backend.sock"
+  elif live_sock=$(live_source_socket) && [[ -S $live_sock ]]; then
+    socket=$live_sock
   else
+    matches=()
     for candidate in "$runtime"/omarchy-audio-control/backend-*.sock; do
-      if [[ -S $candidate ]]; then
-        socket=$candidate
-        break
-      fi
+      [[ -S $candidate ]] && matches+=("$candidate")
     done
-    [[ -n $socket ]] || socket="$runtime/omarchy-audio-control/backend.sock"
+    if (( ${#matches[@]} == 1 )); then
+      socket=${matches[0]}
+    elif (( ${#matches[@]} > 1 )); then
+      echo "Multiple audio backend sockets found; cannot determine target daemon" >&2
+      exit 1
+    else
+      socket="$runtime/omarchy-audio-control/backend.sock"
+    fi
   fi
 fi
 params=$(jq -cn --arg direction "$direction" --argjson id "$node_id" \

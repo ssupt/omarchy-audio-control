@@ -65,6 +65,8 @@ CursorSurface {
     }
 
     Row {
+      LayoutMirroring.enabled: false
+      LayoutMirroring.childrenInherit: true
       width: parent.width
       spacing: Style.space(8)
 

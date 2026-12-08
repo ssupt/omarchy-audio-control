@@ -24,7 +24,8 @@ const MAX_OPERATIONS: u32 = 32;
 
 #[derive(Default)]
 struct CatalogState {
-    fingerprint: String,
+    fingerprint: u64,
+    initialized: bool,
     last_sequence: u64,
 }
 
@@ -40,9 +41,17 @@ pub struct Service {
     operations: Arc<tokio::sync::Semaphore>,
     users: watch::Sender<usize>,
     draining: AtomicBool,
+    shutdown: watch::Sender<bool>,
     microphone: tokio::sync::Mutex<microphone::Session>,
     diagnostics: tokio::sync::Mutex<Option<diagnostics::Sample>>,
     catalog: std::sync::Mutex<CatalogState>,
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        self.draining.store(true, Ordering::SeqCst);
+        let _ = self.shutdown.send(true);
+    }
 }
 
 #[derive(Deserialize)]
@@ -103,6 +112,7 @@ impl Service {
             operations: Arc::new(tokio::sync::Semaphore::new(MAX_OPERATIONS as usize)),
             users: watch::channel(0).0,
             draining: AtomicBool::new(false),
+            shutdown: watch::channel(false).0,
             microphone: tokio::sync::Mutex::new(microphone::Session::default()),
             diagnostics: tokio::sync::Mutex::new(None),
             catalog: std::sync::Mutex::new(CatalogState::default()),
@@ -123,6 +133,17 @@ impl Service {
         self: Arc<Self>,
         request: Request,
     ) -> Result<tokio::task::JoinHandle<Result<Value>>> {
+        self.dispatch_for(request, None)
+    }
+
+    pub fn dispatch_for(
+        self: Arc<Self>,
+        request: Request,
+        connection: Option<u64>,
+    ) -> Result<tokio::task::JoinHandle<Result<Value>>> {
+        if self.draining.load(Ordering::SeqCst) {
+            return Err(Failure::new("disconnected", "Audio service is stopping"));
+        }
         let permit = self
             .operations
             .clone()
@@ -130,18 +151,27 @@ impl Service {
             .map_err(|_| Failure::new("busy", "Audio operation queue is full"))?;
         Ok(tokio::spawn(async move {
             let _permit = permit;
-            self.handle(&request).await
+            self.handle_for(&request, connection).await
         }))
+    }
+
+    pub async fn connection_closed(&self, connection: u64) {
+        self.stop_microphone_for_connection(connection).await;
     }
 
     pub async fn drain(&self) {
         self.draining.store(true, Ordering::SeqCst);
+        let _ = self.shutdown.send(true);
         self.stop_microphone(None, true).await;
         // The listener is closed before this barrier, so no new work can arrive.
-        let _ = self.operations.acquire_many(MAX_OPERATIONS).await;
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            self.operations.acquire_many(MAX_OPERATIONS),
+        )
+        .await;
         // Stop any microphone session that was still initializing when drain began.
         self.stop_microphone(None, true).await;
-        let _transaction = self.mutation.lock().await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), self.mutation.lock()).await;
     }
 
     async fn transaction(&self) -> Result<tokio::sync::MutexGuard<'_, ()>> {
@@ -167,6 +197,14 @@ impl Service {
     }
 
     pub async fn handle(self: &Arc<Self>, request: &Request) -> Result<Value> {
+        self.handle_for(request, None).await
+    }
+
+    pub async fn handle_for(
+        self: &Arc<Self>,
+        request: &Request,
+        connection: Option<u64>,
+    ) -> Result<Value> {
         match request.method.as_str() {
             "hello" => {
                 request.params::<NoParams>()?;
@@ -196,7 +234,7 @@ impl Service {
             }
             "node.audio" | "node.level" => self.audio_request(request).await,
             "audio.mute_all" => self.master_mute_request(request).await,
-            "microphone.start" => self.start_microphone(request).await,
+            "microphone.start" => self.start_microphone(request, connection).await,
             "microphone.stop" => self.stop_microphone_request(request).await,
             "default.set" | "default.compat" | "route.set" => self.routing_request(request).await,
             "rules.delete_app" if self.native.is_some() => self.routing_request(request).await,
@@ -242,11 +280,11 @@ impl Drop for Lease {
                 .users
                 .send_modify(|users| *users = users.saturating_sub(1));
             if *service.users.borrow() == 0 {
-                tokio::spawn(async move {
-                    if *service.users.borrow() == 0 {
-                        service.stop_microphone(None, true).await;
-                    }
-                });
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        service.stop_microphone_if_idle().await;
+                    });
+                }
             }
         }
     }

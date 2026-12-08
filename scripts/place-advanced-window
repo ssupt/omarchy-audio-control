@@ -23,16 +23,24 @@ for (( attempt = 0; attempt < 40; attempt++ )); do
   clients_json=$(timeout 2 hyprctl clients -j 2>/dev/null |
     head -c "$((maximum_hyprland_bytes + 1))") || exit 1
   (( ${#clients_json} <= maximum_hyprland_bytes )) || exit 1
-  client=$(jq -c '
+  client=$(jq -r '
     if type == "array" then
-      [.[-4096:][]
-        | select(.class == "org.quickshell" and .title == "Advanced Audio Control")][-1] // empty
+      ([.[-4096:][]
+        | select(.class == "org.quickshell" and .title == "Advanced Audio Control")][-1]) as $win
+      | if $win then
+          [($win.address // ""), (($win.floating // false) | tostring), (($win.workspace.id // "") | tostring)]
+          | @tsv
+        else empty end
     else empty end
   ' <<<"$clients_json") || exit 1
 
-  address=$(jq -r '.address // empty' <<<"$client")
-  floating=$(jq -r '.floating // false' <<<"$client")
-  current_workspace=$(jq -r '.workspace.id // empty' <<<"$client")
+  if [[ -n $client ]]; then
+    IFS=$'\t' read -r address floating current_workspace <<<"$client"
+  else
+    address=""
+    floating=""
+    current_workspace=""
+  fi
   if [[ $address =~ ^0x[0-9a-fA-F]+$ ]]; then
     window="address:$address"
     if [[ $current_workspace != "$target_workspace" ]]; then

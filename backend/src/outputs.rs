@@ -310,32 +310,43 @@ pub fn master_targets(graph: &Graph) -> MasterTargets<'_> {
         };
     }
     let (view, names) = View::build(graph);
-    if let Some(default_sink) = routing::default_name(graph, routing::Direction::Playback)
-        .and_then(|name| view.sinks.get(name.as_str()).copied())
-    {
-        let volume = view.mute_target(default_sink);
-        if !volume.serial.is_empty() {
-            if volume.audio.muted.is_some() {
-                outputs.insert(volume.id, volume);
-            } else {
-                default_output_unmutable = true;
+    if let Some(name) = routing::default_name(graph, routing::Direction::Playback) {
+        if let Some(default_sink) = view.sinks.get(name.as_str()).copied() {
+            let volume = view.mute_target(default_sink);
+            if !volume.serial.is_empty() {
+                if volume.audio.muted.is_some() {
+                    outputs.insert(volume.id, volume);
+                } else {
+                    default_output_unmutable = true;
+                }
             }
+        } else if names.get(name.as_str()).copied().unwrap_or(0) > 1
+            && graph.nodes.values().any(|n| n.name == name && sink(n))
+        {
+            default_output_unmutable = true;
         }
     }
-    let default_source =
-        routing::default_name(graph, routing::Direction::Recording).and_then(|name| {
-            (names.get(name.as_str()).copied() == Some(1)).then(|| {
-                graph.nodes.values().find(|n| {
-                    n.name == name
-                        && routing::endpoint_available(graph, n, routing::Direction::Recording)
-                        && !n.serial.is_empty()
-                })
-            })?
-        });
-    if let Some(source) = default_source {
-        if source.audio.muted.is_some() {
-            inputs.insert(source.id, source);
-        } else {
+    let mut default_source = None;
+    if let Some(name) = routing::default_name(graph, routing::Direction::Recording) {
+        if names.get(name.as_str()).copied() == Some(1) {
+            if let Some(source) = graph.nodes.values().find(|n| {
+                n.name == name
+                    && routing::endpoint_available(graph, n, routing::Direction::Recording)
+                    && !n.serial.is_empty()
+            }) {
+                default_source = Some(source);
+                if source.audio.muted.is_some() {
+                    inputs.insert(source.id, source);
+                } else {
+                    default_input_unmutable = true;
+                }
+            }
+        } else if names.get(name.as_str()).copied().unwrap_or(0) > 1
+            && graph.nodes.values().any(|n| {
+                n.name == name
+                    && routing::endpoint_available(graph, n, routing::Direction::Recording)
+            })
+        {
             default_input_unmutable = true;
         }
     }

@@ -36,10 +36,10 @@ Item {
     anchors.right: parent.right
     anchors.bottom: parent.bottom
     opacity: root.microphoneMuted ? 0.68 : 1
-    scale: visible ? 1 : 0.65
+    scale: visible ? 1 : 0.95
 
-    Behavior on opacity { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
-    Behavior on scale { NumberAnimation { duration: 140; easing.type: Easing.OutBack } }
+    Behavior on opacity { NumberAnimation { duration: Style.duration(140); easing.type: Easing.OutCubic } }
+    Behavior on scale { NumberAnimation { duration: Style.duration(140); easing.type: Easing.OutCubic } }
 
     Text {
       textFormat: Text.PlainText

@@ -22,9 +22,23 @@ struct Options {
     plugin_daemon: bool,
 }
 
-#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
-async fn main() {
-    if let Err(error) = run().await {
+fn main() {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("omarchy-audio-service: {error}");
+            std::process::exit(1);
+        }
+    };
+    let result = runtime.block_on(run());
+    // Bound teardown so a parked blocking stdin read in --stdio mode cannot
+    // prevent SIGTERM/SIGINT exit after service.drain() has already completed.
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    if let Err(error) = result {
         eprintln!("omarchy-audio-service: {error}");
         std::process::exit(1);
     }
@@ -39,7 +53,6 @@ async fn run() -> Result<(), Box<dyn Error>> {
         let path = options.socket.map(Ok).unwrap_or_else(default_socket_path)?;
         return request(&path, &method, params).await;
     }
-    let service = Service::start()?;
     let (shutdown, receiver) = watch::channel(false);
     tokio::spawn(async move {
         let mut term =
@@ -51,6 +64,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         shutdown.send_replace(true);
     });
     if options.stdio {
+        let service = Service::start()?;
         let result = serve(
             BufReader::new(tokio::io::stdin()),
             tokio::io::stdout(),
@@ -63,20 +77,43 @@ async fn run() -> Result<(), Box<dyn Error>> {
     }
     if options.socket.is_none() && !options.plugin_daemon {
         if let Some(listener) = systemd_listener()? {
-            let result = serve_listener(listener, None, service.clone(), receiver).await;
+            let service = Service::start()?;
+            let result = serve_listener(
+                listener,
+                None,
+                service.clone(),
+                receiver,
+                Some(Duration::from_secs(30)),
+            )
+            .await;
             service.drain().await;
             return Ok(result?);
         }
     }
+    let idle_timeout = if options.socket.is_some() {
+        None
+    } else {
+        Some(Duration::from_secs(30))
+    };
     let path = if options.plugin_daemon {
         omarchy_audio_service::launch::socket_path()?
     } else {
         options.socket.map(Ok).unwrap_or_else(default_socket_path)?
     };
+    // Acquire socket ownership before starting PipeWire and file watchers so
+    // concurrent daemon launches that lose the race exit cheaply.
     let mut socket = bind_socket(&path)?;
+    let service = Service::start()?;
     eprintln!("listening on {}", path.display());
     let listener = socket.take_listener();
-    let result = serve_listener(listener, Some(socket), service.clone(), receiver).await;
+    let result = serve_listener(
+        listener,
+        Some(socket),
+        service.clone(),
+        receiver,
+        idle_timeout,
+    )
+    .await;
     service.drain().await;
     Ok(result?)
 }
@@ -87,6 +124,10 @@ async fn request(
     params: Value,
 ) -> Result<(), Box<dyn Error>> {
     let stream = tokio::net::UnixStream::connect(path).await?;
+    // SAFETY: geteuid has no preconditions.
+    if stream.peer_cred()?.uid() != unsafe { libc::geteuid() } {
+        return Err("Refusing to talk to an audio service owned by another user".into());
+    }
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
     for (id, method, params) in [("cli-hello", "hello", json!({})), ("cli-1", method, params)] {

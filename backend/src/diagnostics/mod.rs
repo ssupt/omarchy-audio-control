@@ -135,12 +135,54 @@ async fn capture(program: &str, args: &[&str], limit: usize) -> Result<String> {
     run(command, None, limit).await
 }
 
+fn passwd_user_and_home() -> (String, String) {
+    let uid = unsafe { libc::geteuid() };
+    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::zeroed();
+    let mut buffer = vec![0u8; 4096];
+    let mut result = std::ptr::null_mut();
+    let rc = unsafe {
+        libc::getpwuid_r(
+            uid,
+            pwd.as_mut_ptr(),
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            &mut result,
+        )
+    };
+    if rc != 0 || result.is_null() {
+        return (String::new(), String::new());
+    }
+    let pwd = unsafe { pwd.assume_init() };
+    let user = if pwd.pw_name.is_null() {
+        String::new()
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(pwd.pw_name) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    let home = if pwd.pw_dir.is_null() {
+        String::new()
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(pwd.pw_dir) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    (user, home)
+}
+
 pub async fn copy(snapshot: &Value) -> Result<()> {
+    let (pw_user, pw_home) = passwd_user_and_home();
     let user = std::env::var("USER")
-        .or_else(|_| std::env::var("LOGNAME"))
-        .unwrap_or_default();
+        .ok()
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var("LOGNAME").ok().filter(|v| !v.is_empty()))
+        .unwrap_or(pw_user);
+    let home = std::env::var("HOME")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or(pw_home);
     let host = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
-    let report = support_report(snapshot, &user, host.trim());
+    let report = report::support_report_with_home(snapshot, &user, host.trim(), &home);
     let mut command = Command::new("wl-copy");
     command
         .args(["--type", "text/plain"])

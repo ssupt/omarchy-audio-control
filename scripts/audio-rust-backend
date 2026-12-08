@@ -82,15 +82,22 @@ is_known_shipped_unit() {
   esac
 }
 
+build_artifacts=""
+
 build() {
-  local artifacts
-  artifacts=$(mktemp)
+  build_artifacts=$(mktemp)
+  trap '[[ -n ${build_artifacts:-} ]] && rm -f -- "$build_artifacts"' EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
   if ! cargo build --locked --release --manifest-path "$MANIFEST" \
-      --message-format=json-render-diagnostics >"$artifacts"; then
-    rm -f -- "$artifacts"
+      --message-format=json-render-diagnostics >"$build_artifacts"; then
+    rm -f -- "$build_artifacts"
+    build_artifacts=""
+    trap - EXIT HUP INT TERM
     return 1
   fi
-  BINARY=$(python3 - "$artifacts" <<'PY'
+  BINARY=$(python3 - "$build_artifacts" <<'PY'
 import json, sys
 paths = [v['executable'] for line in open(sys.argv[1])
          if (v := json.loads(line)).get('reason') == 'compiler-artifact'
@@ -99,7 +106,9 @@ if len(paths) != 1: raise SystemExit('Could not identify the built backend execu
 print(paths[0])
 PY
   )
-  rm -f -- "$artifacts"
+  rm -f -- "$build_artifacts"
+  build_artifacts=""
+  trap - EXIT HUP INT TERM
 }
 manager() {
   if [[ -z $STAGE ]]; then
@@ -334,14 +343,26 @@ case $ACTION in
         fi
       done
     done
+    [[ ! -L $UNIT_DIR ]] || {
+      echo "Refusing to use symlinked systemd user unit directory" >&2; exit 1;
+    }
+    if [[ -d $UNIT_DIR ]]; then
+      unit_dir_mode=$(stat -c '%a' -- "$UNIT_DIR" 2>/dev/null) || exit 1
+      [[ $unit_dir_mode =~ ^[0-7]{3,4}$ ]] && (( (8#${unit_dir_mode: -3} & 0022) == 0 )) && [[ -O $UNIT_DIR ]] || {
+        echo "Refusing to use writable systemd user unit directory" >&2; exit 1;
+      }
+    fi
     ensure_dir "$LIBEXEC_DIR/releases" 755
     ensure_dir "$UNIT_DIR" 755
-    ensure_dir "$CONFIG_BASE/omarchy" 755
+    ensure_dir "$CONFIG_BASE/omarchy" 700
     unit_stage=""
     state_stage=""
     link_dir=""
     release=$(mktemp -d "$LIBEXEC_DIR/releases/release.XXXXXXXX")
     trap 'rm -rf -- "${unit_stage:-}" "${state_stage:-}" "${link_dir:-}" "$release"; rmdir -- "$UNIT_STATE_DIR" "$LIBEXEC_DIR/releases" "$LIBEXEC_DIR" 2>/dev/null || true' EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
     ensure_dir "$UNIT_STATE_DIR" 700
     [[ -d $UNIT_STATE_DIR && ! -L $UNIT_STATE_DIR ]] || {
       echo "Refusing to use symlinked unit state directory" >&2; exit 1;
@@ -432,9 +453,19 @@ case $ACTION in
     fi
     trap - EXIT HUP INT TERM
     rm -rf -- "$unit_stage" "$state_stage"
+    # Prune stale releases while keeping the current and previous releases.
+    previous_name=${previous#releases/}
+    for old_release in "$LIBEXEC_DIR"/releases/release.*; do
+      [[ -d $old_release && ! -L $old_release && -f $old_release/.audio-control-release ]] || continue
+      old_name=${old_release##*/}
+      if [[ $old_name != "${release##*/}" && $old_name != "$previous_name" ]]; then
+        rm -rf -- "$old_release"
+      fi
+    done
     echo "Installed $LIBEXEC_DIR/current"
     ;;
   uninstall)
+    [[ -z $BINARY ]] || { echo "--binary is not valid for uninstall" >&2; exit 2; }
     acquire_install_lock
     [[ ! -L $LIBEXEC_DIR ]] || {
       echo "Refusing to use symlinked libexec directory" >&2; exit 1;
@@ -466,6 +497,9 @@ case $ACTION in
     [[ ! -d $UNIT_DIR ]] || uninstall_stage_parent=$UNIT_DIR
     uninstall_stage=$(mktemp -d "$uninstall_stage_parent/.audio-backend-uninstall.XXXXXXXX")
     trap 'rm -rf -- "$uninstall_stage"' EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
     for unit in "$SERVICE" "$SOCKET"; do
       # Stop previously installed units even after edits. Keep edited files and
       # account for loaded units and enablement links after a file is removed.

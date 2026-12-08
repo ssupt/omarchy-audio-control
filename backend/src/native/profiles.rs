@@ -154,10 +154,10 @@ impl Change {
         if self.require_prepared {
             for identity in &self.prepared {
                 let node = validate_identity(graph, identity)?;
-                let audio = super::audio::route_for(graph, node)
-                    .map(|(_, route)| &route.audio)
-                    .unwrap_or(&node.audio);
-                if audio.muted != Some(true) {
+                let muted = super::audio::route_for(graph, node)
+                    .and_then(|(_, route)| route.audio.muted)
+                    .or(node.audio.muted);
+                if muted != Some(true) {
                     return Err(Failure::new(
                         "conflict",
                         "Audio changed during profile preparation",
@@ -165,11 +165,17 @@ impl Change {
                 }
             }
             if graph.nodes.values().any(|n| {
-                n.properties.get("device.id").and_then(|v| v.parse().ok()) == Some(device.id)
+                let class = n.properties.get("media.class").map(String::as_str);
+                let inactive_bluez_loopback = self.before.profile.sources == 0
+                    && class == Some("Audio/Source")
                     && matches!(
-                        n.properties.get("media.class").map(String::as_str),
-                        Some("Audio/Sink" | "Audio/Source")
+                        n.properties.get("bluez5.loopback").map(String::as_str),
+                        Some("true" | "1")
                     )
+                    && n.state != "Running";
+                !inactive_bluez_loopback
+                    && n.properties.get("device.id").and_then(|v| v.parse().ok()) == Some(device.id)
+                    && matches!(class, Some("Audio/Sink" | "Audio/Source"))
                     && !self
                         .prepared
                         .iter()
@@ -183,7 +189,7 @@ impl Change {
         }
         Ok(device.id)
     }
-    pub(super) fn apply(&self, graph: &Graph, proxies: &Proxies) -> Result<()> {
+    pub(super) fn apply(&self, graph: &Graph, proxies: &Proxies) -> Result<u32> {
         let device_id = self.validate(graph)?;
         let proxy = proxies
             .devices
@@ -195,7 +201,7 @@ impl Change {
         proxy
             .device
             .set_param(spa::param::ParamType::Profile, 0, pod);
-        Ok(())
+        Ok(device_id)
     }
 }
 fn profile_pod(index: i32) -> Result<Vec<u8>> {
@@ -266,7 +272,7 @@ impl Handle {
             .inner
             .sender
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .clone()
             .ok_or_else(|| Failure::new("disconnected", "PipeWire is unavailable"))?;
         let (reply, receive) = oneshot::channel();

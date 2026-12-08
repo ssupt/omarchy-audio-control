@@ -6,12 +6,14 @@ Item {
   id: root
   property var service: null
   readonly property var settings: service ? service.policies : ({})
-  readonly property bool loaded: !!service && service.ready && service.state.graphReady === true
+  readonly property bool loaded: !!service && service.ready && service.snapshot.graphReady === true
   property string error: ""
   property string pendingKey: ""
+  property bool destroying: false
   readonly property bool writing: pendingKey !== ""
   readonly property bool busy: writing || (!!service && service.transactionBusy)
   onSettingsChanged: settled()
+  Component.onDestruction: destroying = true
 
   readonly property var coreDefinitions: [
     {
@@ -94,8 +96,9 @@ Item {
     error = ""
     pendingKey = key
     service.request("policy.set", {
-      generation: service.state.generation, key: key, value: value
+      generation: service.snapshot.generation, key: key, value: value
     }, function(_result, failure) {
+      if (root.destroying) return
       root.pendingKey = ""
       root.error = failure ? failure.message : ""
       root.settled()

@@ -16,14 +16,21 @@ Item {
   property bool pendingRecord: false
   property string localError: ""
   property int secondsRemaining: 0
-  readonly property var job: service && service.ready && service.state.microphone
-    && service.state.microphone.owner === owner ? service.state.microphone : ({})
+  property bool destroying: false
+  readonly property var job: service && service.ready && service.snapshot.microphone
+    && service.snapshot.microphone.owner === owner ? service.snapshot.microphone : ({})
   readonly property string rawTestState: String(job.state || "idle")
   readonly property string testState: cancelPending && (pending || rawTestState === "starting")
     ? "cancelling" : rawTestState
   readonly property string error: localError || String(job.error || "")
-  readonly property bool microphoneMuted: !inputDeviceLive || !inputDevice
-    || !inputDevice.audio || inputDevice.audio.muted
+  readonly property bool microphoneMuted: isMicrophoneMuted()
+
+  function isMicrophoneMuted() {
+    try {
+      return !inputDeviceLive || !inputDevice || inputDevice.ready !== true
+        || !inputDevice.audio || inputDevice.audio.muted === true
+    } catch (_error) { return true }
+  }
   readonly property bool busy: pending || testState === "starting" || testState === "cancelling"
     || testState === "recording" || testState === "playing"
   readonly property real level: microphoneMuted ? 0 : Math.max(0, Math.min(1, Number(peakMonitor.peak) || 0))
@@ -40,6 +47,7 @@ Item {
     localError = ""
     secondsRemaining = record ? 5 : 0
     service.request("microphone.start", { owner: owner, record: record, identity: identity }, function(_result, error) {
+      if (root.destroying) return
       var wasCancelled = root.cancelPending
       root.pending = false
       root.cancelPending = false
@@ -55,6 +63,7 @@ Item {
     if (rawTestState === "idle" && !pending) return
     if (pending || rawTestState === "starting") cancelPending = true
     service.request("microphone.stop", { owner: owner, discard: discard }, function(_result, error) {
+      if (root.destroying) return
       if (error) {
         root.cancelPending = false
         root.localError = error.message
@@ -84,12 +93,16 @@ Item {
   onInputDeviceChanged: if (rawTestState !== "idle" || pending) discard()
   onInputDeviceLiveChanged: if (!inputDeviceLive && (rawTestState !== "idle" || pending)) discard()
   onSessionActiveChanged: if (!sessionActive && (rawTestState !== "idle" || pending)) discard()
-  Component.onDestruction: if (rawTestState !== "idle" || pending) discard()
+  Component.onDestruction: {
+    destroying = true
+    if (rawTestState !== "idle" || pending) discard()
+  }
+  readonly property bool peakMonitorActive: root.sessionActive && root.testState === "recording"
+    && root.inputDeviceLive && Model.inputPeakSupported(root.inputDevice)
   PwNodePeakMonitor {
     id: peakMonitor
-    node: root.inputDevice
-    enabled: root.sessionActive && root.testState === "recording"
-      && root.inputDeviceLive && Model.inputPeakSupported(root.inputDevice)
+    node: root.peakMonitorActive ? root.inputDevice : null
+    enabled: root.peakMonitorActive
   }
   Timer {
     interval: 1000; repeat: true; running: root.testState === "recording"

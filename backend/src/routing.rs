@@ -435,7 +435,8 @@ pub async fn set(native: &Handle, params: &Set) -> Result<()> {
     }
     let batch = Batch {
         generation: graph.generation.clone(),
-        nodes: vec![params.identity.clone(), params.target.clone()],
+        nodes: vec![params.identity.clone()],
+        target_nodes: vec![params.target.clone()],
         checks: vec![],
         changes,
     };
@@ -470,7 +471,7 @@ pub async fn set(native: &Handle, params: &Set) -> Result<()> {
             if let Some(current) =
                 target(&graph, stream, direction).map_err(|e| Failure::unknown(e.message))?
             {
-                if current.id != params.target.id
+                if (current.id != params.target.id || current.serial != params.target.serial)
                     && previous
                         .as_ref()
                         .is_none_or(|p| current.id != p.id || current.serial != p.serial)

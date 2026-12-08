@@ -33,6 +33,14 @@ impl Pipe {
             std::fs::File::from_raw_fd(copy)
         };
         use std::os::fd::AsRawFd;
+        use std::os::unix::fs::MetadataExt;
+        let kind = file.metadata()?.mode() & libc::S_IFMT;
+        if !matches!(kind, libc::S_IFIFO | libc::S_IFSOCK | libc::S_IFCHR) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Plugin relay requires pipe, socket, or terminal standard I/O",
+            ));
+        }
         // SAFETY: file owns a valid descriptor for both fcntl calls.
         unsafe {
             let flags = libc::fcntl(file.as_raw_fd(), libc::F_GETFL);
@@ -70,11 +78,22 @@ impl Pipe {
 }
 
 pub fn socket_path() -> io::Result<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
     let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|value| !value.is_empty())
         .ok_or_else(|| io::Error::other("XDG_RUNTIME_DIR is not set"))?;
     let runtime = PathBuf::from(runtime);
     if !runtime.is_absolute() {
         return Err(io::Error::other("XDG_RUNTIME_DIR must be absolute"));
+    }
+    let metadata = std::fs::symlink_metadata(&runtime)?;
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    if !metadata.is_dir() || metadata.uid() != uid || metadata.mode() & 0o022 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "XDG_RUNTIME_DIR must be a private directory owned by this user",
+        ));
     }
     Ok(runtime
         .join("omarchy-audio-control")
@@ -83,6 +102,13 @@ pub fn socket_path() -> io::Result<PathBuf> {
 
 async fn connect_ready(path: &Path) -> io::Result<UnixStream> {
     let mut socket = UnixStream::connect(path).await?;
+    // SAFETY: geteuid has no preconditions.
+    if socket.peer_cred()?.uid() != unsafe { libc::geteuid() } {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Refusing to connect to an audio service owned by another user",
+        ));
+    }
     // A dying daemon may still accept connections. Probe before forwarding any
     // client bytes, so retrying startup cannot replay an admitted operation.
     timeout(Duration::from_secs(1), async {

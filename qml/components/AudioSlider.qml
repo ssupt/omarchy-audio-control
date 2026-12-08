@@ -25,6 +25,13 @@ Item {
     + (meterEnabled ? Math.max(2, Style.space(2)) : 0)
   property real knobSize: Math.max(14, Math.round(Style.spacing.controlHeight * 0.38))
   property real liveValue: value
+  property real wheelAccumulator: 0
+  property string accessibleName: "Level"
+  readonly property bool settling: releaseSettleTimer.running
+
+  Accessible.role: Accessible.Slider
+  Accessible.name: accessibleName
+  Accessible.description: Math.round(progress * 100) + "%"
 
   // Optional notches cut into the track in the panel background color.
   property int tickCount: 0
@@ -41,7 +48,24 @@ Item {
   readonly property color meterColor: meterAlert ? meterAlertColor
     : (bar ? bar.foreground : Commons.Color.foreground)
 
-  onValueChanged: if (!dragging) liveValue = value
+  onValueChanged: {
+    if (dragging) return
+    if (settling) {
+      if (Math.abs(value - liveValue) <= Math.max(0.015, step * 0.4)) {
+        releaseSettleTimer.stop()
+        liveValue = value
+      }
+      return
+    }
+    liveValue = value
+  }
+
+  Timer {
+    id: releaseSettleTimer
+    interval: 350
+    repeat: false
+    onTriggered: if (!root.dragging) root.liveValue = root.value
+  }
 
   signal moved(real value)
   signal released(real value)
@@ -61,6 +85,7 @@ Item {
   }
 
   function cancelDrag() {
+    releaseSettleTimer.stop()
     pointer.touchDrag = false
     dragging = false
     liveValue = value
@@ -106,7 +131,7 @@ Item {
     width: track.width * Math.max(0, Math.min(1, root.meterLevel))
     color: root.meterColor
 
-    Behavior on width { NumberAnimation { duration: 70 } }
+    Behavior on width { NumberAnimation { duration: Style.duration(70) } }
   }
 
   Rectangle {
@@ -185,6 +210,7 @@ Item {
 
     onPressed: function(mouse) {
       if (mouse.button !== Qt.LeftButton) return
+      releaseSettleTimer.stop()
       touchDrag = mouse.source !== Qt.MouseEventNotSynthesized
       root.dragging = true
       root.liveValue = valueFromX(mouse.x)
@@ -214,7 +240,7 @@ Item {
       touchDrag = false
       root.dragging = false
       root.released(root.liveValue)
-      root.liveValue = root.value
+      releaseSettleTimer.restart()
     }
     onCanceled: {
       touchDrag = false
@@ -224,16 +250,19 @@ Item {
       if (mouse.button === Qt.RightButton) root.rightClicked()
     }
     onWheel: function(wheel) {
-      if (!root.wheelAdjustsSliders || wheel.angleDelta.y === 0) {
+      if (!root.wheelAdjustsSliders || root.dragging || wheel.angleDelta.y === 0) {
         wheel.accepted = false
         return
       }
-      var delta = wheel.angleDelta.y > 0 ? root.step : -root.step
-      var next = Math.max(root.minimum, Math.min(root.maximum, root.liveValue + delta))
+      var stepsInfo = Util.wheelSteps(root.wheelAccumulator, wheel.angleDelta.y)
+      root.wheelAccumulator = stepsInfo.remainder
+      if (stepsInfo.steps === 0) return
+      var next = Math.max(root.minimum, Math.min(root.maximum, root.liveValue + stepsInfo.steps * root.step))
       if (root.integer) next = Math.round(next)
       root.liveValue = next
       root.moved(next)
       root.released(next)
+      releaseSettleTimer.restart()
     }
   }
 }

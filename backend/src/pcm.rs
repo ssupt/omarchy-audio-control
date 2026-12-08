@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::ptr::{NonNull, null_mut};
+use std::sync::OnceLock;
 
 const RATES: &[u32] = &[
     8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 64000, 88200, 96000, 176400,
@@ -149,59 +150,85 @@ impl<T> Drop for Owned<T> {
     }
 }
 
-// Keep libasound optional for systems running PipeWire without ALSA devices.
-pub(crate) fn probe(endpoint: Endpoint) -> Result<Vec<Mode>> {
-    let unavailable = |_| Failure::new("unsupported", "ALSA hardware probing is unavailable");
-    // SAFETY: this is the system libasound ABI and all borrowed symbols stay
-    // inside this call, including destruction of the PCM and parameter handles.
-    unsafe {
-        let alsa = Library::new("libasound.so.2").map_err(unavailable)?;
+struct Alsa {
+    _library: Library,
+    open: unsafe extern "C" fn(*mut *mut c_void, *const c_char, c_int, c_int) -> c_int,
+    close: unsafe extern "C" fn(*mut c_void) -> c_int,
+    allocate: unsafe extern "C" fn(*mut *mut c_void) -> c_int,
+    free: unsafe extern "C" fn(*mut c_void),
+    any: unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int,
+    channels: unsafe extern "C" fn(*mut c_void, *mut c_void, c_uint) -> c_int,
+    lookup: unsafe extern "C" fn(*const c_char) -> c_int,
+    format: unsafe extern "C" fn(*mut c_void, *mut c_void, c_int) -> c_int,
+    exact_rate: unsafe extern "C" fn(*mut c_void, *mut c_void, c_uint, c_int) -> c_int,
+}
+
+fn alsa() -> Result<&'static Alsa> {
+    static ALSA: OnceLock<std::result::Result<Alsa, ()>> = OnceLock::new();
+    let loaded = ALSA.get_or_init(|| unsafe {
+        let library = Library::new("libasound.so.2").map_err(|_| ())?;
         macro_rules! function {
             ($name:literal, $signature:ty) => {
-                *alsa
+                *library
                     .get::<$signature>(concat!($name, "\0").as_bytes())
-                    .map_err(unavailable)?
+                    .map_err(|_| ())?
             };
         }
-        let open = function!(
-            "snd_pcm_open",
-            unsafe extern "C" fn(*mut *mut c_void, *const c_char, c_int, c_int) -> c_int
-        );
-        let close = function!("snd_pcm_close", unsafe extern "C" fn(*mut c_void) -> c_int);
-        let allocate = function!(
-            "snd_pcm_hw_params_malloc",
-            unsafe extern "C" fn(*mut *mut c_void) -> c_int
-        );
-        let free = function!("snd_pcm_hw_params_free", unsafe extern "C" fn(*mut c_void));
-        let any = function!(
-            "snd_pcm_hw_params_any",
-            unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int
-        );
-        let channels = function!(
-            "snd_pcm_hw_params_set_channels",
-            unsafe extern "C" fn(*mut c_void, *mut c_void, c_uint) -> c_int
-        );
-        let lookup = function!(
-            "snd_pcm_format_value",
-            unsafe extern "C" fn(*const c_char) -> c_int
-        );
-        let format = function!(
-            "snd_pcm_hw_params_set_format",
-            unsafe extern "C" fn(*mut c_void, *mut c_void, c_int) -> c_int
-        );
-        let exact_rate = function!(
-            "snd_pcm_hw_params_test_rate",
-            unsafe extern "C" fn(*mut c_void, *mut c_void, c_uint, c_int) -> c_int
-        );
+        Ok(Alsa {
+            open: function!(
+                "snd_pcm_open",
+                unsafe extern "C" fn(*mut *mut c_void, *const c_char, c_int, c_int) -> c_int
+            ),
+            close: function!("snd_pcm_close", unsafe extern "C" fn(*mut c_void) -> c_int),
+            allocate: function!(
+                "snd_pcm_hw_params_malloc",
+                unsafe extern "C" fn(*mut *mut c_void) -> c_int
+            ),
+            free: function!("snd_pcm_hw_params_free", unsafe extern "C" fn(*mut c_void)),
+            any: function!(
+                "snd_pcm_hw_params_any",
+                unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int
+            ),
+            channels: function!(
+                "snd_pcm_hw_params_set_channels",
+                unsafe extern "C" fn(*mut c_void, *mut c_void, c_uint) -> c_int
+            ),
+            lookup: function!(
+                "snd_pcm_format_value",
+                unsafe extern "C" fn(*const c_char) -> c_int
+            ),
+            format: function!(
+                "snd_pcm_hw_params_set_format",
+                unsafe extern "C" fn(*mut c_void, *mut c_void, c_int) -> c_int
+            ),
+            exact_rate: function!(
+                "snd_pcm_hw_params_test_rate",
+                unsafe extern "C" fn(*mut c_void, *mut c_void, c_uint, c_int) -> c_int
+            ),
+            _library: library,
+        })
+    });
+    loaded
+        .as_ref()
+        .map_err(|()| Failure::new("unsupported", "ALSA hardware probing is unavailable"))
+}
 
+// Keep libasound optional for systems running PipeWire without ALSA devices,
+// and cache the dlopen handle for process lifetime so ALSA global state is not leaked.
+pub(crate) fn probe(endpoint: Endpoint) -> Result<Vec<Mode>> {
+    let alsa = alsa()?;
+    // SAFETY: this is the system libasound ABI, cached for the process lifetime,
+    // and PCM/parameter handles are released in LIFO order before returning.
+    unsafe {
         let mut name = format!("hw:{},{}", endpoint.card, endpoint.device);
         if let Some(subdevice) = endpoint.subdevice {
             name.push_str(&format!(",{subdevice}"));
         }
-        let name = CString::new(name).unwrap();
+        let name = CString::new(name)
+            .map_err(|_| Failure::new("invalid_params", "Invalid ALSA hardware name"))?;
         let mut pcm = null_mut();
         // ALSA stream values are playback=0 and capture=1. NONBLOCK=1.
-        let status = open(&mut pcm, name.as_ptr(), i32::from(endpoint.capture), 1);
+        let status = (alsa.open)(&mut pcm, name.as_ptr(), i32::from(endpoint.capture), 1);
         if status < 0 {
             return Err(if status == -libc::EBUSY || status == -libc::EAGAIN {
                 Failure::new("device_busy", "Pause audio on this device and try again")
@@ -219,34 +246,42 @@ pub(crate) fn probe(endpoint: Endpoint) -> Result<Vec<Mode>> {
                 unsafe { (self.1)(self.0.as_ptr()) };
             }
         }
-        let pcm = Pcm(NonNull::new(pcm).unwrap(), close);
+        let pcm = NonNull::new(pcm).ok_or_else(|| {
+            Failure::new(
+                "unavailable",
+                "Could not open this ALSA device for a format check",
+            )
+        })?;
+        let pcm = Pcm(pcm, alsa.close);
         let mut params = null_mut();
-        if allocate(&mut params) < 0 {
+        if (alsa.allocate)(&mut params) < 0 {
             return Err(Failure::new(
                 "io_error",
                 "Could not allocate ALSA format parameters",
             ));
         }
+        let params = NonNull::new(params)
+            .ok_or_else(|| Failure::new("io_error", "Could not allocate ALSA format parameters"))?;
         let params = Owned {
-            pointer: NonNull::new(params).unwrap(),
-            release: free,
+            pointer: params,
+            release: alsa.free,
         };
         let mut modes = Vec::new();
         for sample in Format::ALL {
             let handle = pcm.0.as_ptr();
             let hw = params.pointer.as_ptr();
-            if any(handle, hw) < 0
+            if (alsa.any)(handle, hw) < 0
                 || endpoint
                     .channels
-                    .is_some_and(|count| channels(handle, hw, count) < 0)
-                || format(handle, hw, lookup(sample.alsa().as_ptr())) < 0
+                    .is_some_and(|count| (alsa.channels)(handle, hw, count) < 0)
+                || (alsa.format)(handle, hw, (alsa.lookup)(sample.alsa().as_ptr())) < 0
             {
                 continue;
             }
             modes.extend(
                 RATES
                     .iter()
-                    .filter(|&&rate| exact_rate(handle, hw, rate, 0) >= 0)
+                    .filter(|&&rate| (alsa.exact_rate)(handle, hw, rate, 0) >= 0)
                     .map(|&rate| Mode {
                         rate,
                         format: sample,

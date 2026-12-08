@@ -112,18 +112,30 @@ fn owned_group_available(graph: &Graph, node: &Node, rules: Option<&Value>) -> b
     else {
         return false;
     };
-    let owned = node
+    let owner = node
         .properties
         .get("application.id")
-        .is_some_and(|v| v == "ssupt.audio-control")
-        && node
-            .properties
-            .get("omarchy.audio.group.id")
-            .is_some_and(|v| v == id)
-        && node
-            .properties
-            .get("node.virtual")
-            .is_some_and(|v| matches!(v.as_str(), "true" | "1"));
+        .map(String::as_str)
+        .unwrap_or("");
+    let group_prop = node
+        .properties
+        .get("omarchy.audio.group.id")
+        .map(String::as_str)
+        .unwrap_or("");
+    let description = node
+        .properties
+        .get("node.description")
+        .or_else(|| node.properties.get("device.description"))
+        .map(String::as_str);
+    let virtual_node = node
+        .properties
+        .get("node.virtual")
+        .is_some_and(|v| matches!(v.as_str(), "true" | "1"));
+    let owned = virtual_node
+        && ((owner == "ssupt.audio-control" && group_prop == id)
+            || (owner.is_empty()
+                && group_prop.is_empty()
+                && description == Some("Omarchy_Output_Group")));
     owned && group_members_ready(graph, id, &node.name, rules)
 }
 fn resolve_default<'a>(
@@ -478,7 +490,8 @@ fn device_step_plan(node: &Node, step: &Value, overdrive: bool) -> Result<(Vec<f
         levels[left] *= if balance > 0.0 { 1.0 - balance } else { 1.0 };
         levels[right] *= if balance < 0.0 { 1.0 + balance } else { 1.0 };
     }
-    let muted = text(step, "direction") == "input" && step["muted"] == true;
+    let muted =
+        text(step, "direction") == "input" && step.get("muted") != Some(&Value::Bool(false));
     Ok((levels, muted, original_muted))
 }
 async fn device(native: &Handle, step: &Value, overdrive: bool) -> Result<StepOutcome> {
@@ -551,19 +564,32 @@ async fn device(native: &Handle, step: &Value, overdrive: bool) -> Result<StepOu
         return Ok(StepOutcome::Applied);
     }
     let current = native.snapshot();
-    let live = native::validate_identity(&current, &identity)?;
+    let live = native::validate_identity(&current, &identity)
+        .map_err(|_| Failure::unknown("Audio device changed during scene recovery"))?;
     // Avoid overwriting an unrelated external level change during recovery.
     if !close(&live.audio.volumes, &levels) && !close(&live.audio.volumes, &node.audio.volumes) {
         return Err(Failure::unknown(
             "Device changed externally during scene recovery",
         ));
     }
+    let restored_volumes: Vec<f64> = node
+        .audio
+        .volumes
+        .iter()
+        .map(|v| {
+            if v.is_finite() {
+                v.clamp(0.0, 1.5)
+            } else {
+                0.0
+            }
+        })
+        .collect();
     native
         .patch(
             identity.clone(),
             AudioPatch {
                 muted: Some(true),
-                volumes: Some(node.audio.volumes.clone()),
+                volumes: Some(restored_volumes),
             },
         )
         .await
@@ -661,6 +687,17 @@ mod tests {
         assert_eq!(levels, vec![0.5]);
         assert!(!muted);
         assert!(!original_muted);
+
+        // Missing or null mute on an input device must fail closed to muted.
+        let omitted = json!({
+            "kind": "device",
+            "direction": "input",
+            "name": "alsa_input.usb",
+            "volume": 0.5,
+            "balance": 0.0
+        });
+        let (_, muted, _) = device_step_plan(&mic, &omitted, false).unwrap();
+        assert!(muted);
     }
 
     #[test]

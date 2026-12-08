@@ -323,15 +323,25 @@ inspect_menu() {
   ' < "$menu_file"
 }
 
+active_menu_tmp=""
+trap '[[ -n ${active_menu_tmp:-} ]] && rm -f -- "$active_menu_tmp"' EXIT
+
+check_menu_regular() {
+  if [[ -L $menu_file || (-e $menu_file && ! -f $menu_file) ]]; then
+    echo "Audio menu configuration is not a regular file" >&2
+    return 1
+  fi
+}
+
 install_entry() {
   if [[ ! -f $menu_file ]]; then
-    tmp=$(mktemp "${menu_file}.tmp.XXXXXX")
-    trap 'rm -f -- "$tmp"' EXIT
-    printf '{\n%s\n%s\n}\n' "$marker" "$entry" >"$tmp"
-    validate_menu "$tmp" || exit 1
-    chmod 600 -- "$tmp"
-    mv -f -- "$tmp" "$menu_file"
-    trap - EXIT
+    active_menu_tmp=$(mktemp -- "${menu_file}.tmp.XXXXXX")
+    printf '{\n%s\n%s\n}\n' "$marker" "$entry" >"$active_menu_tmp"
+    validate_menu "$active_menu_tmp" || exit 1
+    check_menu_regular || exit 1
+    chmod 600 -- "$active_menu_tmp"
+    mv -f -- "$active_menu_tmp" "$menu_file"
+    active_menu_tmp=""
     refresh_menu
     return
   fi
@@ -360,8 +370,7 @@ install_entry() {
     exit 1
   }
 
-  tmp=$(mktemp "${menu_file}.tmp.XXXXXX")
-  trap 'rm -f -- "$tmp"' EXIT
+  active_menu_tmp=$(mktemp -- "${menu_file}.tmp.XXXXXX")
   for (( i = 0; i < ${#lines[@]}; i++ )); do
     if (( i == closing )); then
       line=${lines[$i]}
@@ -383,14 +392,15 @@ install_entry() {
       continue
     fi
     printf '%s\n' "${lines[$i]}"
-  done >"$tmp"
-  validate_menu "$tmp" || {
+  done >"$active_menu_tmp"
+  validate_menu "$active_menu_tmp" || {
     echo "Could not create a valid audio menu configuration" >&2
     exit 1
   }
-  chmod 600 -- "$tmp"
-  mv -f -- "$tmp" "$menu_file"
-  trap - EXIT
+  check_menu_regular || exit 1
+  chmod 600 -- "$active_menu_tmp"
+  mv -f -- "$active_menu_tmp" "$menu_file"
+  active_menu_tmp=""
   refresh_menu
 }
 
@@ -408,8 +418,7 @@ remove_entry() {
   [[ -n $edits ]] || return 0
   IFS=$'\t' read -r marker_start marker_end entry_start entry_end comma <<<"$edits"
   IFS= read -r -d '' menu_text <"$menu_file" || true
-  tmp=$(mktemp "${menu_file}.tmp.XXXXXX")
-  trap 'rm -f -- "$tmp"' EXIT
+  active_menu_tmp=$(mktemp -- "${menu_file}.tmp.XXXXXX")
   if (( comma >= entry_end )); then
     menu_text=${menu_text:0:comma}${menu_text:comma+1}
   fi
@@ -421,15 +430,16 @@ remove_entry() {
     fi
     menu_text=${menu_text:0:comma}${menu_text:comma+1}
   fi
-  printf '%s' "$menu_text" >"$tmp"
+  printf '%s' "$menu_text" >"$active_menu_tmp"
   # jq also catches an escaped spelling of the key left by a duplicate entry.
-  if ! validate_menu "$tmp" || menu_has_entry "$tmp"; then
+  if ! validate_menu "$active_menu_tmp" || menu_has_entry "$active_menu_tmp"; then
     echo "Could not remove the audio menu entry safely" >&2
     exit 1
   fi
-  chmod 600 -- "$tmp"
-  mv -f -- "$tmp" "$menu_file"
-  trap - EXIT
+  check_menu_regular || exit 1
+  chmod 600 -- "$active_menu_tmp"
+  mv -f -- "$active_menu_tmp" "$menu_file"
+  active_menu_tmp=""
   refresh_menu
 }
 
@@ -440,12 +450,14 @@ if [[ $action == remove && ! -d $menu_dir ]]; then
   exit 0
 fi
 mkdir -p -- "$menu_dir"
+resolved_menu_dir=$(readlink -f -- "$menu_dir") || {
+  echo "The audio menu directory is not safe" >&2
+  exit 1
+}
+menu_file="$resolved_menu_dir/$(basename -- "$menu_file")"
 audio_open_lock_path "${menu_file}.lock" 9 \
   "Audio menu configuration is busy; try again" || exit 1
-if [[ -L $menu_file || (-e $menu_file && ! -f $menu_file) ]]; then
-  echo "Audio menu configuration is not a regular file" >&2
-  exit 1
-fi
+check_menu_regular || exit 1
 if [[ -e $menu_file ]] &&
     (( $(stat -c %s -- "$menu_file" 2>/dev/null || printf '%s' "$((maximum_menu_bytes + 1))") > maximum_menu_bytes )); then
   echo "Audio menu configuration is too large; refusing to rewrite it" >&2

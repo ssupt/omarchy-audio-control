@@ -1,7 +1,6 @@
 import QtQuick
 import QtQuick.Controls
 import Quickshell
-import Quickshell.Io
 import Quickshell.Services.Mpris
 import Quickshell.Services.Pipewire
 import qs.Ui
@@ -21,8 +20,38 @@ Panel {
   AudioRuntime { id: runtime }
 
   property var service: null
+  property var registeredAudioService: null
   readonly property var audioService: service ? service : bar && bar.shell
     ? bar.shell.serviceFor("ssupt.audio-control") : null
+  readonly property bool activeMonitor: !!bar && bar.activeMonitor === true
+  function toggleQuickMixer() {
+    root.toggle()
+    return true
+  }
+  function syncQuickPanelRegistration() {
+    if (registeredAudioService && registeredAudioService !== audioService
+        && typeof registeredAudioService.unregisterQuickPanel === "function")
+      registeredAudioService.unregisterQuickPanel(root)
+    registeredAudioService = audioService
+    if (registeredAudioService && typeof registeredAudioService.registerQuickPanel === "function")
+      registeredAudioService.registerQuickPanel(root)
+  }
+  onAudioServiceChanged: syncQuickPanelRegistration()
+  Component.onCompleted: syncQuickPanelRegistration()
+  Component.onDestruction: {
+    if (registeredAudioService && typeof registeredAudioService.unregisterQuickPanel === "function")
+      registeredAudioService.unregisterQuickPanel(root)
+    registeredAudioService = null
+  }
+  Connections {
+    target: root.audioService
+    function onReadyChanged() {
+      if (!root.audioService || !root.audioService.ready) {
+        root.cachedAudioSinks = []
+        root.cachedAudioSources = []
+      }
+    }
+  }
   readonly property var nodes: Pipewire.nodes ? Pipewire.nodes.values : []
   readonly property var outputState: audioService && audioService.ready ? audioService.outputs : null
   readonly property var sink: Model.outputDefaultNode(nodes, Pipewire.defaultAudioSink, outputState)
@@ -43,13 +72,6 @@ Panel {
       root.streamRouteSetError = "Application route changed, but its saved rule could not be updated"
     }
   }
-  AudioOutputGroupsController {
-    service: root.audioService
-    id: outputGroups
-    // A degraded group that is still the default must first move its
-    // following streams to a surviving member. Reconciliation can safely
-    // unload the virtual sink after that transactional default change ends.
-  }
   readonly property var mprisPlayers: Mpris.players ? Mpris.players.values : []
   readonly property var appLibrary: bar && bar.shell ? bar.shell.appLibrary : null
   readonly property var mediaService: bar && bar.shell
@@ -60,6 +82,7 @@ Panel {
   readonly property bool audioPreferencesLoaded: !!audioService && audioService.ready && !!audioService.stores.preferences
   readonly property bool outputOverdrive: !!audioService && !!audioService.stores.settings && audioService.stores.settings.outputOverdrive === true
   readonly property bool audioControlSettingsLoaded: !!audioService && audioService.ready && !!audioService.stores.settings
+  onAudioControlSettingsLoadedChanged: if (audioControlSettingsLoaded) enforceOutputVolumeLimit()
   readonly property var audioScenes: audioService && audioService.stores.scenes ? audioService.stores.scenes.scenes : []
   readonly property bool audioScenesLoaded: !!audioService && audioService.ready && !!audioService.stores.scenes
   readonly property var audioRules: rulesStore.rules
@@ -133,7 +156,7 @@ Panel {
 
   readonly property var cachedVisibleAudioSinks: cachedAudioSinks.filter(function(node) {
     var name = Model.nodeName(node)
-    return name !== "" && outputSinkRouteAvailable(node) && !deviceHidden(name)
+    return name !== "" && mutableAudioNode(node) && outputSinkRouteAvailable(node) && !deviceHidden(name)
   })
   readonly property var cachedVisibleAudioSources: cachedAudioSources.filter(function(node) {
     var name = Model.nodeName(node)
@@ -308,7 +331,7 @@ Panel {
   property var displayAudioSources: []
   property var displayAudioStreams: []
   property var displayRecordingStreams: []
-  readonly property string nodeGeneration: audioService && audioService.state.generation || ""
+  readonly property string nodeGeneration: audioService && audioService.snapshot.generation || ""
   AudioNodeModel { id: sinkRows; nodes: root.displayAudioSinks; generation: root.nodeGeneration }
   AudioNodeModel { id: sourceRows; nodes: root.displayAudioSources; generation: root.nodeGeneration }
   AudioNodeModel { id: streamRows; nodes: root.displayAudioStreams; generation: root.nodeGeneration }
@@ -331,13 +354,12 @@ Panel {
   readonly property string panelError: !audioService || !audioService.ready
     ? "Audio service is unavailable" : audioService.error !== "" ? audioService.error
     : interactionError !== "" ? interactionError : defaultDeviceError !== ""
-    ? defaultDeviceError : (streamRouteError !== "" ? streamRouteError
-      : (outputGroups.error !== "" ? outputGroups.error : rulesStore.error))
+    ? defaultDeviceError : (streamRouteError !== "" ? streamRouteError : rulesStore.error)
   property var pendingStreamRoute: null
   property bool defaultSetPending: false
   property bool masterMutePending: false
   readonly property bool routeMutationBusy: !audioService || !audioService.ready || audioService.transactionBusy || defaultSetPending
-    || masterMutePending || pendingStreamRoute !== null || rulesStore.busy || outputGroups.busy
+    || masterMutePending || pendingStreamRoute !== null || rulesStore.busy
   readonly property bool directDeviceMutationBusy: !audioService || !audioService.ready || audioService.transactionBusy || sceneController.busy
     || defaultSetPending || masterMutePending
   onDirectDeviceMutationBusyChanged: if (!directDeviceMutationBusy)
@@ -485,8 +507,8 @@ Panel {
   // confirmed PipeWire state across all active playback and recording targets.
   readonly property bool hasOutput: mutableAudioNode(volumeSink)
   readonly property bool hasInput: mutableAudioNode(source)
-  readonly property var masterState: audioService && audioService.ready && audioService.state && audioService.state.master
-    ? audioService.state.master : null
+  readonly property var masterState: audioService && audioService.ready && audioService.snapshot && audioService.snapshot.master
+    ? audioService.snapshot.master : null
   readonly property bool activeRecordingMuted: masterState
     ? masterState.recordingMuted === true
     : inputMuted
@@ -935,6 +957,8 @@ Panel {
   }
 
   function enforceOutputVolumeLimit() {
+    if (!audioControlSettingsLoaded || (audioService && audioService.storeErrors && audioService.storeErrors.settings))
+      return
     if (outputOverdrive || directDeviceMutationBusy) return
     if (outputVolume > 1) setOutputVolume(1)
     for (var i = 0; i < candidateStreams.length; i++) {
@@ -1171,10 +1195,12 @@ Panel {
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
 
+  readonly property bool inputPeakActive: (root.opened || root.recordingApplicationCount > 0)
+    && root.inputPeakSupported && !!root.source
   PwNodePeakMonitor {
     id: inputPeakMonitor
-    node: root.inputPeakSupported ? root.source : null
-    enabled: (root.opened || root.recordingApplicationCount > 0) && !!node
+    node: root.inputPeakActive ? root.source : null
+    enabled: root.inputPeakActive
   }
 
   AudioSceneController {
@@ -1893,7 +1919,7 @@ Panel {
                 }
                 onPopupToggled: function(open) {
                   root.updateStreamOutputMenu(open)
-                  if (!open) Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+                  if (!open && root.opened) Qt.callLater(function() { if (root.opened) keyCatcher.forceActiveFocus() })
                 }
               }
             }
@@ -1970,7 +1996,7 @@ Panel {
                 }
                 onPopupToggled: function(open) {
                   root.updateStreamOutputMenu(open)
-                  if (!open) Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+                  if (!open && root.opened) Qt.callLater(function() { if (root.opened) keyCatcher.forceActiveFocus() })
                 }
               }
             }
